@@ -161,7 +161,9 @@ impl TestDriver {
             .collect())
     }
 
-    /// **What the browser settled on, rather than what a rule says.**
+    /// **What the browser settled on, rather than what a rule says**, for one
+    /// CSS property of an element, or of its `pseudo` element (`::before`)
+    /// where that is not empty.
     pub async fn computed(
         &self,
         element: &TestElement,

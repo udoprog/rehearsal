@@ -224,7 +224,10 @@ impl TestElement {
         Ok(())
     }
 
-    /// The same with `alt` held.
+    /// [`Self::drag_by`] with `alt` held. [`TestDriver::drop_held_alt`] lets
+    /// go of both.
+    ///
+    /// [`TestDriver::drop_held_alt`]: crate::TestDriver::drop_held_alt
     pub async fn alt_drag_by(&self, dx: i64, dy: i64) -> Result<()> {
         tracing::trace!(dx, dy, "Dragging element with alt held");
 

@@ -36,7 +36,8 @@ impl TestDriver {
         Ok(())
     }
 
-    /// Press the middle button over an element.
+    /// Press the middle button over an element, as events dispatched on it
+    /// rather than a press through WebDriver.
     pub async fn middle_click(&self, element: &TestElement) -> Result<()> {
         tracing::trace!("Middle-clicking an element");
 
@@ -104,8 +105,8 @@ impl TestDriver {
         Ok(())
     }
 
-    /// The same for a drag that was begun with `alt` held, which has to give
-    /// the key back as well as the button.
+    /// Let go of a drag begun with [`TestElement::alt_drag_by`], giving the key
+    /// back as well as the button.
     pub async fn drop_held_alt(&self) -> Result<()> {
         tracing::trace!("Releasing a held drag and the alt key with it");
 

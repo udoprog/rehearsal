@@ -288,7 +288,9 @@ impl Engine {
         self.installed().is_some()
     }
 
-    /// Whether this engine's browser is here, whether or not its driver is.
+    /// Whether this engine's browser is here for a driver to be fetched for,
+    /// whether or not its driver is. Only Chrome's driver can be fetched, so
+    /// this is always `false` for Firefox.
     pub fn browser_present(self) -> bool {
         match self {
             Engine::Firefox => false,

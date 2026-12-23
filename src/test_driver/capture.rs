@@ -8,8 +8,9 @@ use crate::TestDriver;
 use crate::driver::with_cleanup;
 
 impl TestDriver {
-    /// A screenshot of the whole page as the PNG the browser hands back, for a
-    /// test that reads a frame rather than writing one out. Taken whether or
+    /// A screenshot of what the window shows of the page, not of what is
+    /// scrolled out of it, as the PNG the browser hands back, for a test that
+    /// reads a frame rather than writing one out. Taken whether or
     /// not `E2E_SHOTS` is set, since an assertion that measures a frame has to
     /// have one on every run rather than only when somebody is looking.
     ///
@@ -53,7 +54,7 @@ impl TestDriver {
         }
     }
 
-    /// Write a screenshot of the whole page to `path`.
+    /// Write what [`Self::screenshot_png`] takes to `path`.
     pub async fn screenshot(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         std::fs::write(path, self.screenshot_png().await?)?;
         Ok(())

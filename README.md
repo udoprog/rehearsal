@@ -151,9 +151,9 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 | `--last-session`, `--session NAME` | Run only what did not pass in that session. |
 | `--timeout SECONDS` | How long one test may run. Defaults to [`Config::timeout`], else 30; 0 waits for ever. |
 | `--timings` | Under each test, how long each phase took (browser open, fixture start, recycle and quit, tab reset, [`Fixture::prepare`], navigation, the test itself) and its slowest waits. |
-| `--grace SECONDS` | How long a running test is given to finish after Ctrl-C or SIGTERM. |
+| `--grace SECONDS` | How long a running test is given to finish after Ctrl-C or SIGTERM. Defaults to 30. |
 | `--lock target\|project\|none` | Which other runs this one waits for: those in the same build directory (the default), every worktree of the Git project, or none. |
-| `--lock-wait SECONDS` | How long to wait for that lock. |
+| `--lock-wait SECONDS` | How long to wait for that lock. Defaults to 300; 0 waits for ever. |
 | `--max-browsers N` | How many browsers every yew-e2e run of this user on the machine may have open at once between them; 0 is no limit. Defaults to the memory available when the run starts over about 1 GiB a Firefox or 512 MiB a Chrome, at least 1 (4 where that cannot be read, off Linux). Runs only share a budget as far as they agree on its size. |
 | `--max-browsers-wait SECONDS` | How long opening a browser waits for a slot in that budget before the run stops, leaving what is left not run. Defaults to 300; 0 waits for ever. |
 
