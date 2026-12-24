@@ -3,8 +3,10 @@
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use reqwest::blocking::{Client, ClientBuilder, Response};
 
 use crate::driver::Engine;
 
@@ -17,20 +19,25 @@ const CACHE: &str = "e2e";
 /// download that goes with it.
 const INDEX: &str = "https://googlechromelabs.github.io/chrome-for-testing/latest-patch-versions-per-build-with-downloads.json";
 
-/// What Chrome for Testing calls the platform this is being built for.
-const PLATFORM: &str = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-    "win64"
-} else if cfg!(all(target_os = "windows", target_arch = "x86")) {
-    "win32"
-} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    "mac-arm64"
-} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-    "mac-x64"
-} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-    "linux64"
-} else {
-    ""
-};
+/// How long connecting to a download may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a download may go without a byte arriving. How long it takes
+/// altogether is not limited, since that is up to the connection.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What Chrome for Testing calls a platform, if it publishes for it at all.
+fn platform(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("win64"),
+        ("windows", "x86") => Some("win32"),
+        ("macos", "aarch64") => Some("mac-arm64"),
+        ("macos", "x86_64") => Some("mac-x64"),
+        ("linux", "x86_64") => Some("linux64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        _ => None,
+    }
+}
 
 /// Where a fetched driver for `engine` that matches the installed browser is,
 /// whether or not it is there yet.
@@ -70,26 +77,29 @@ pub(crate) fn fetch(engine: Engine) -> Result<PathBuf> {
         );
     }
 
-    if PLATFORM.is_empty() {
-        bail!(
-            "Chrome for Testing publishes no chromedriver for {} on {}. Install \
-             one by hand and put it on PATH.",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
-    }
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+
+    let platform = platform(os, arch).with_context(|| {
+        anyhow!(
+            "Chrome for Testing publishes no chromedriver for {os} on {arch}. \
+             Install one by hand and put it on PATH."
+        )
+    })?;
 
     let installed = chrome_version()?;
     let build = build_of(&installed)?;
 
     tracing::info!("Chrome {installed} is installed; looking for a chromedriver for {build}");
 
-    let url = download_url(&build, &installed)?;
+    let client = client()?;
+    let url = download_url(&client, platform, &build, &installed)?;
 
     tracing::info!("Fetching {url}");
 
-    let archive = reqwest::blocking::get(&url)
-        .and_then(reqwest::blocking::Response::error_for_status)
+    let archive = client
+        .get(&url)
+        .send()
+        .and_then(Response::error_for_status)
         .with_context(|| anyhow!("Fetching {url}"))?
         .bytes()
         .with_context(|| anyhow!("Reading {url}"))?;
@@ -101,6 +111,22 @@ pub(crate) fn fetch(engine: Engine) -> Result<PathBuf> {
     tracing::info!("chromedriver {installed} is at {}", at.display());
 
     Ok(at)
+}
+
+/// The client that everything is fetched with.
+///
+/// Built from the asynchronous builder because only that one can limit the time
+/// between reads. The blocking client's own timeout, 30 seconds by default,
+/// covers the whole body, which a slow connection does not get through.
+fn client() -> Result<Client> {
+    let builder = reqwest::ClientBuilder::new()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(IDLE_TIMEOUT);
+
+    ClientBuilder::from(builder)
+        .timeout(None)
+        .build()
+        .context("Building the client to fetch a driver with")
 }
 
 /// Pull the one file out of the archive and put it where it belongs.
@@ -239,15 +265,14 @@ fn chrome_roots() -> Vec<PathBuf> {
 /// Everywhere else, where the browser answers for itself.
 #[cfg(not(windows))]
 fn unix_chrome_version() -> Result<String> {
-    const NAMES: [&str; 4] = [
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-    ];
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let commands = chrome_commands(std::env::consts::OS, home.as_deref());
 
-    for name in NAMES {
-        let Ok(output) = std::process::Command::new(name).arg("--version").output() else {
+    for command in &commands {
+        let Ok(output) = std::process::Command::new(command)
+            .arg("--version")
+            .output()
+        else {
             continue;
         };
 
@@ -265,8 +290,37 @@ fn unix_chrome_version() -> Result<String> {
     bail!(
         "No Chrome found: tried {}. The suite needs a browser to drive; install \
          Chrome, or install geckodriver and run with --browser firefox.",
-        NAMES.join(", ")
+        commands
+            .iter()
+            .map(|command| command.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     )
+}
+
+/// What Chrome may be started as, in the order it is looked for.
+///
+/// On macOS an installed Chrome is an application bundle and puts nothing on
+/// `PATH`. The bundles come first there, since they are what chromedriver
+/// starts.
+#[cfg(not(windows))]
+fn chrome_commands(os: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    const BUNDLE: &str = "Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+    const NAMES: [&str; 4] = [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ];
+
+    let bundles = [Some(Path::new("/")), home]
+        .into_iter()
+        .flatten()
+        .filter(|_| os == "macos")
+        .map(|root| root.join(BUNDLE));
+
+    bundles.chain(NAMES.map(PathBuf::from)).collect()
 }
 
 /// Whether a word is a Chrome version: four numbers separated by dots.
@@ -312,9 +366,11 @@ fn build_of(version: &str) -> Result<String> {
 }
 
 /// Ask Chrome for Testing where the chromedriver for this build is.
-fn download_url(build: &str, installed: &str) -> Result<String> {
-    let index: serde_json::Value = reqwest::blocking::get(INDEX)
-        .and_then(reqwest::blocking::Response::error_for_status)
+fn download_url(client: &Client, platform: &str, build: &str, installed: &str) -> Result<String> {
+    let index: serde_json::Value = client
+        .get(INDEX)
+        .send()
+        .and_then(Response::error_for_status)
         .with_context(|| anyhow!("Fetching {INDEX}"))?
         .json()
         .with_context(|| anyhow!("Reading {INDEX}"))?;
@@ -338,7 +394,7 @@ fn download_url(build: &str, installed: &str) -> Result<String> {
         .with_context(|| anyhow!("Build {build} publishes a Chrome but no chromedriver"))?;
 
     for download in downloads {
-        if download.get("platform").and_then(serde_json::Value::as_str) == Some(PLATFORM) {
+        if download.get("platform").and_then(serde_json::Value::as_str) == Some(platform) {
             let url = download
                 .get("url")
                 .and_then(serde_json::Value::as_str)
@@ -348,7 +404,7 @@ fn download_url(build: &str, installed: &str) -> Result<String> {
         }
     }
 
-    bail!("Build {build} publishes no chromedriver for {PLATFORM}")
+    bail!("Build {build} publishes no chromedriver for {platform}")
 }
 
 #[cfg(test)]
@@ -358,7 +414,7 @@ mod tests {
 
     use zip::write::SimpleFileOptions;
 
-    use super::{build_of, cache_path, extract, is_version, older};
+    use super::{build_of, cache_path, extract, is_version, older, platform};
     use crate::driver::Engine;
 
     /// A zip laid out the way Chrome for Testing lays out its own.
@@ -446,6 +502,41 @@ mod tests {
 
         assert!(extract(&zip, "chromedriver", &at).is_err());
         assert!(listing(dir.path()).is_empty());
+    }
+
+    /// Including Linux on ARM, which only recent builds are published for.
+    #[test]
+    fn platforms_are_named_as_chrome_for_testing_names_them() {
+        assert_eq!(platform("linux", "x86_64"), Some("linux64"));
+        assert_eq!(platform("linux", "aarch64"), Some("linux-arm64"));
+        assert_eq!(platform("macos", "aarch64"), Some("mac-arm64"));
+        assert_eq!(platform("windows", "x86"), Some("win32"));
+        assert_eq!(platform("linux", "riscv64"), None);
+    }
+
+    /// **An ordinary install on macOS is an application bundle**, for every
+    /// user or for one, and is on no `PATH`.
+    #[cfg(not(windows))]
+    #[test]
+    fn chrome_is_looked_for_in_the_applications_of_a_mac() {
+        use super::chrome_commands;
+
+        let home = Path::new("/Users/somebody");
+        let mac = chrome_commands("macos", Some(home));
+
+        assert_eq!(
+            mac[0],
+            Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        );
+        assert_eq!(
+            mac[1],
+            home.join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        );
+        assert_eq!(mac[2], Path::new("google-chrome"));
+
+        let linux = chrome_commands("linux", Some(home));
+        assert_eq!(linux[0], Path::new("google-chrome"));
+        assert_eq!(linux.len() + 2, mac.len());
     }
 
     /// **The shape test decides what gets turned into a download URL**, since it

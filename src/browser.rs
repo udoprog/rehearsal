@@ -101,9 +101,10 @@ impl Browser {
             None => None,
         };
         let engine = crate::harness::engine();
+        let binary = crate::harness::driver(engine)?;
         let deadline = time::Instant::now() + STARTUP_TIMEOUT;
         let caps = engine.capabilities(crate::harness::headed())?;
-        let webdriver = phase(Phase::DriverSpawn, Driver::new(engine, deadline)).await?;
+        let webdriver = phase(Phase::DriverSpawn, Driver::new(engine, &binary, deadline)).await?;
         let mut browser = phase(
             Phase::SessionCreate,
             Self::connect(webdriver, caps, deadline),

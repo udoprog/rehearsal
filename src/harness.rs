@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -32,6 +33,11 @@ static TIMINGS: OnceLock<bool> = OnceLock::new();
 
 /// Which browser this run drives, decided once for the same reason.
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+/// The driver every browser of this run is started with, looked up once. A
+/// fetched one is found by asking Chrome its version, which changes when Chrome
+/// updates itself during the run.
+static DRIVER: OnceLock<PathBuf> = OnceLock::new();
 
 /// The machine-wide budget each browser takes a slot from; `None` inside is
 /// no limit, and unset (the crate's own tests) is none either.
@@ -84,6 +90,18 @@ pub fn engine() -> Engine {
     }
 }
 
+/// The driver to start a browser of `engine` with: the one this run settled
+/// on, or what is installed where no run has (the crate's own tests).
+pub(crate) fn driver(engine: Engine) -> Result<PathBuf> {
+    if let Some(driver) = DRIVER.get() {
+        return Ok(driver.clone());
+    }
+
+    engine
+        .installed()
+        .with_context(|| format!("No {} to drive {engine} with", engine.driver()))
+}
+
 /// What `--browser` and `E2E_BROWSER` between them say, or detection where
 /// neither does.
 fn choose(named: Option<Engine>) -> Result<Engine> {
@@ -100,14 +118,27 @@ fn choose(named: Option<Engine>) -> Result<Engine> {
     };
 
     if !engine.available() && !engine.browser_present() {
-        anyhow::bail!(
-            "--browser {engine} needs {driver}, and neither it nor a {engine} to \
-             fetch one for is on this machine.",
-            driver = engine.driver()
-        );
+        anyhow::bail!(undrivable(engine));
     }
 
     Ok(engine)
+}
+
+/// What to say of an engine that was asked for and has no driver, nor a browser
+/// to fetch one for.
+fn undrivable(engine: Engine) -> String {
+    let driver = engine.driver();
+
+    match engine {
+        Engine::Firefox => format!(
+            "--browser {engine} needs {driver}, which is not on PATH. Install \
+             {driver} and put it on PATH."
+        ),
+        Engine::Chrome => format!(
+            "--browser {engine} needs {driver}, and neither it nor a {engine} to \
+             fetch one for is on this machine."
+        ),
+    }
 }
 
 /// The tests this run may choose from, in the order they were declared.
@@ -392,6 +423,7 @@ impl<F: Fixture> Suite<F> {
 
         let driver = engine.provision()?;
         tracing::info!("Driving {engine} with {}", driver.display());
+        _ = DRIVER.set(driver);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1961,6 +1993,22 @@ fn strip_hash(name: &str) -> &str {
             base
         }
         _ => name,
+    }
+}
+
+#[cfg(test)]
+mod undrivable_tests {
+    use super::{Engine, undrivable};
+
+    /// Firefox is not looked for and geckodriver is never fetched, so neither
+    /// is claimed.
+    #[test]
+    fn a_missing_geckodriver_is_to_be_installed() {
+        let said = undrivable(Engine::Firefox);
+
+        assert!(said.contains("Install geckodriver"), "{said}");
+        assert!(!said.contains("fetch"), "{said}");
+        assert!(undrivable(Engine::Chrome).contains("fetch"));
     }
 }
 

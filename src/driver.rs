@@ -3,7 +3,7 @@
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -434,19 +434,11 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    /// Start one, and do not return until it says where it is answering.
-    pub(crate) async fn new(engine: Engine, deadline: Instant) -> Result<Self> {
+    /// Start `binary`, and do not return until it says where it is answering.
+    pub(crate) async fn new(engine: Engine, binary: &Path, deadline: Instant) -> Result<Self> {
         use tokio::process::Command;
 
-        let binary = engine.installed().with_context(|| {
-            anyhow!(
-                "No {} to drive {engine} with. It is provisioned once before the \
-                 run starts; see `harness::choose`.",
-                engine.driver()
-            )
-        })?;
-
-        let mut command = Command::new(&binary);
+        let mut command = Command::new(binary);
         command.args(engine.port_args());
         Self::start_until_it_keeps_a_port(engine, &mut command, deadline).await
     }
