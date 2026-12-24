@@ -85,7 +85,7 @@
 //! A test that needs something other than the bare fixture names it in
 //! parentheses after its name, each word setting a `bool` field of the fixture's
 //! `Setup`. One preceded by `#[ignore]`, or `#[ignore = "reason"]`, runs only
-//! under `--include-ignored`:
+//! under `--include-ignored` or `--ignored`:
 //!
 //! ```ignore
 //! yew_e2e::harness! {
@@ -141,10 +141,12 @@
 //! | `-j`, `--parallel N` | How many tests run at once, each in its own browser. Defaults to 2. |
 //! | `--headed` | Show the browsers. |
 //! | `--browser firefox\|chrome` | Which browser to drive. Detected where not given. |
-//! | `--exact` | Filters match whole names rather than parts of them. |
+//! | `--exact` | Filters, those of `--skip` too, match whole names rather than parts of them. |
+//! | `--skip FILTER` | Leave out the tests this matches. Can be given more than once. |
 //! | `--list` | List the selected tests and run nothing. |
 //! | `--allow-empty` | A run that selects nothing passes rather than fails. |
 //! | `--include-ignored` | Run the tests declared `#[ignore]` as well as the rest. |
+//! | `--ignored` | Run only the tests declared `#[ignore]`. |
 //! | `--last-session`, `--session NAME` | Run only what did not pass in that session, tests declared `#[ignore]` included. Passes when nothing is left. |
 //! | `--timeout SECONDS` | How long one test may run. Defaults to [`Config::timeout`], else 30; 0 waits for ever. |
 //! | `--timings` | Under each test, how long each phase took (browser open, fixture start, recycle and quit, tab reset, [`Fixture::prepare`], navigation, the test itself) and its slowest waits. |

@@ -31,6 +31,25 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
     - run: cargo test --all-targets
     - run: cargo test --doc
+    - run: cargo test --lib -- --ignored
+
+  check:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo check --all-targets
+
+  doc:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo doc --no-deps
 
   clippy:
     runs-on: ubuntu-latest

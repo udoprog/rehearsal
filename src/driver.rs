@@ -169,6 +169,7 @@ impl Process for OwnedProcess {
             // This is the positive PID returned by our process_group(0) spawn.
             // Forget it before reaping, so Drop cannot target a reused group.
             ensure!(group > 0, "invalid owned driver process group");
+            // SAFETY: kill touches no memory of ours.
             if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::ESRCH) {

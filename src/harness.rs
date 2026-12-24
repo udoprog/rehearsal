@@ -1,7 +1,7 @@
 //! The suite's own runner, in place of libtest.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::Write as _;
@@ -142,6 +142,15 @@ fn undrivable(engine: Engine) -> String {
     }
 }
 
+/// The first name that more than one of `tests` has.
+fn repeated<F: Fixture>(tests: &[Test<F>]) -> Option<&str> {
+    let mut seen = HashSet::new();
+    tests
+        .iter()
+        .map(|test| test.name.as_str())
+        .find(|name| !seen.insert(*name))
+}
+
 /// The tests this run may choose from, in the order they were declared.
 pub struct Suite<F: Fixture> {
     tests: Vec<Test<F>>,
@@ -156,7 +165,8 @@ struct Test<F: Fixture> {
     ignored: Option<Ignored>,
 }
 
-/// Why a test is left out of a run unless `--include-ignored` asks for it.
+/// Why a test is left out of a run unless `--include-ignored` or `--ignored`
+/// asks for it.
 struct Ignored {
     reason: Option<String>,
 }
@@ -189,7 +199,7 @@ impl<F: Fixture> Suite<F> {
         }
     }
 
-    /// Declare one test.
+    /// Declare one test. A run is refused where two have the same name.
     pub fn add(&mut self, name: impl Into<String>, start: Start<F>, setup: F::Setup) {
         self.tests.push(Test {
             name: name.into(),
@@ -200,7 +210,7 @@ impl<F: Fixture> Suite<F> {
     }
 
     /// Declare one test that is left out of a run unless `--include-ignored`
-    /// (or `E2E_INCLUDE_IGNORED`) asks for it, as `#[ignore]` does in
+    /// (or `E2E_INCLUDE_IGNORED`) or `--ignored` asks for it, as `#[ignore]` does in
     /// [`harness!`](crate::harness!). It is still listed and selected by
     /// filters, and a run that leaves it out says so, with `reason` where one
     /// is given.
@@ -257,6 +267,13 @@ impl<F: Fixture> Suite<F> {
     }
 
     fn try_run(self, options: Options) -> Result<bool> {
+        // A session tells tests apart by name alone.
+        if let Some(name) = repeated(&self.tests) {
+            anyhow::bail!(
+                "two tests of this suite are called {name}; each needs a name of its own"
+            );
+        }
+
         // Wait before reading --last-session too: the preceding run may still
         // be writing it. Listing is read-only and should never queue a build.
         let _run_lock = if options.list {
@@ -291,16 +308,25 @@ impl<F: Fixture> Suite<F> {
             .filter(|test| options.wants(&test.name))
             .collect::<Vec<_>>();
 
+        let left = picked.as_ref().map(sessions::Session::unfinished);
+
+        if let Some(left) = &left {
+            chosen.retain(|test| left.contains(&test.name.as_str()));
+        }
+
+        // Only a filter can be misspelled: as under libtest, --skip and
+        // --ignored may leave nothing, which they do to a suite when they are
+        // meant for another one of the workspace.
+        let selected = !chosen.is_empty();
+        chosen.retain(|test| options.keeps(test));
+
         // A listing is somebody else's input, so under --list the commentary
         // goes to stderr and stdout stays nothing but the names.
         let mut prose = commentary(options.list);
         let mut finished = false;
 
         if let Some(session) = &picked {
-            let left = session.unfinished();
             let (passed, failed, missed) = session.counts();
-
-            chosen.retain(|test| left.contains(&test.name.as_str()));
 
             _ = writeln!(
                 prose,
@@ -331,7 +357,7 @@ impl<F: Fixture> Suite<F> {
                 _ = writeln!(prose);
             }
 
-            finished = left.is_empty();
+            finished = left.is_some_and(|left| left.is_empty());
 
             if finished {
                 _ = writeln!(prose, "nothing left to run in {}", session.name);
@@ -353,7 +379,7 @@ impl<F: Fixture> Suite<F> {
             return Ok(true);
         }
 
-        if chosen.is_empty() {
+        if !selected {
             anyhow::ensure!(
                 options.allow_empty || finished,
                 "no tests selected by the filter — this is not a pass; the executable may be stale"
@@ -467,7 +493,7 @@ impl<F: Fixture> Suite<F> {
 /// tests its run was asked to run, so one `picked_up` from it runs whether or
 /// not it is declared ignored: leaving it out would pass over its failure.
 fn include_ignored(options: &Options, env: Option<&std::ffi::OsStr>, picked_up: bool) -> bool {
-    picked_up || switch_from(options.include_ignored, env)
+    picked_up || options.ignored || switch_from(options.include_ignored, env)
 }
 
 /// Split what was chosen into what runs and what is left out as ignored, in
@@ -846,7 +872,8 @@ impl Report {
         }
     }
 
-    /// **What one test cost, measured around the test itself.**
+    /// **What one test cost, measured around the test itself**, without its
+    /// cleanup; see [`crate::RunOutcome::took`].
     ///
     /// `took` is `None` where nothing ran to time: a browser that would not
     /// open is not a slow test, and recording the time spent failing to start
@@ -1073,7 +1100,7 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
         };
 
         let waiting = open.waiting();
-        let began = Instant::now();
+        let began = tokio::time::Instant::now();
 
         let running = async {
             let running =
@@ -1092,6 +1119,7 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
                     )),
                     fixture: None,
                     warnings: Vec::new(),
+                    took: began.elapsed(),
                 },
             }
         };
@@ -1135,7 +1163,7 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
         report.borrow_mut().record(
             name,
             outcome.result,
-            Some(began.elapsed()),
+            Some(outcome.took),
             timings.as_ref().map(|timings| timings.take()),
         );
     }
@@ -1226,6 +1254,7 @@ mod lifecycle_tests {
                 result: Ok(()),
                 fixture: None,
                 warnings: Vec::new(),
+                took: Duration::ZERO,
             }
         }
 
@@ -1464,6 +1493,7 @@ mod lifecycle_tests {
                 result: Ok(()),
                 fixture: F::start(setup).await.ok(),
                 warnings: Vec::new(),
+                took: self.body,
             }
         }
 
@@ -1518,6 +1548,41 @@ mod lifecycle_tests {
         let warning = format!("{:#}", report.warnings[0]);
         assert!(warning.contains("quitting the fixture"), "{warning}");
         assert!(warning.contains("still quitting after 30s"), "{warning}");
+    }
+
+    /// **A test is not timed with what follows it**: the last one in a browser
+    /// also waits for its fixture to quit.
+    #[tokio::test(start_paused = true)]
+    async fn a_test_is_timed_without_its_cleanup() {
+        let names = (0..BROWSER_LIFE).map(|n| format!("t{n}"));
+        let session = sessions::Session::new(names.clone());
+        let report = Rc::new(RefCell::new(Report::new(session)));
+
+        let queue: SlowQueue = Rc::new(RefCell::new(
+            names
+                .map(|name| Test {
+                    name,
+                    start: |_, _| Box::pin(async { Ok(()) }),
+                    setup: 5 * SECOND,
+                    ignored: None,
+                })
+                .collect(),
+        ));
+
+        worker_with(
+            queue,
+            report.clone(),
+            Rc::new(Cancel::default()),
+            30 * SECOND,
+            None,
+            || async { Ok(Slow { body: SECOND }) },
+        )
+        .await
+        .unwrap();
+
+        for ran in &report.borrow().session.tests {
+            assert_eq!(ran.seconds, Some(1.0), "{}", ran.name);
+        }
     }
 
     /// **A test whose browser had not opened by the stop is not started**, so
@@ -1774,6 +1839,7 @@ mod lifecycle_tests {
                             result: Err(error),
                             fixture: None,
                             warnings,
+                            took: Duration::ZERO,
                         };
                     }
                 },
@@ -1789,6 +1855,7 @@ mod lifecycle_tests {
                     result: Err(anyhow::anyhow!(message)),
                     fixture: None,
                     warnings,
+                    took: Duration::ZERO,
                 };
             }
 
@@ -1796,6 +1863,7 @@ mod lifecycle_tests {
                 result: Ok(()),
                 fixture: Some(fixture),
                 warnings,
+                took: Duration::ZERO,
             }
         }
 
@@ -2496,15 +2564,24 @@ struct Options {
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_LOCK_WAIT)]
     max_browsers_wait: u16,
 
+    /// Show the browsers.
     #[arg(long)]
     headed: bool,
 
+    /// Which browser to drive, `firefox` or `chrome`. Detected where not given.
     #[arg(long, value_name = "BROWSER")]
     browser: Option<Engine>,
 
+    /// Match whole names with filters, those of --skip too, rather than parts
+    /// of them.
     #[arg(long)]
     exact: bool,
 
+    /// Leave out the tests this matches. Can be given more than once.
+    #[arg(long, value_name = "FILTER")]
+    skip: Vec<String>,
+
+    /// List the selected tests and run nothing.
     #[arg(long)]
     list: bool,
 
@@ -2535,6 +2612,10 @@ struct Options {
     #[arg(long)]
     include_ignored: bool,
 
+    /// Run only the tests declared ignored.
+    #[arg(long, conflicts_with = "include_ignored")]
+    ignored: bool,
+
     /// Say under each test where its time went: opening the browser, the
     /// fixture, the tab, the test itself, and its slowest waits.
     #[arg(long)]
@@ -2556,7 +2637,7 @@ struct Options {
     #[arg(long, value_name = "SCOPE", default_value = "target")]
     lock: crate::run_lock::Scope,
 
-    #[arg(long, hide = true)]
+    #[arg(long, alias = "no-capture", hide = true)]
     nocapture: bool,
     #[arg(long, hide = true)]
     show_output: bool,
@@ -2564,15 +2645,27 @@ struct Options {
     quiet: bool,
     #[arg(long, hide = true, value_name = "FORMAT")]
     format: Option<String>,
+    #[arg(long, hide = true, value_name = "WHEN")]
+    color: Option<String>,
+    #[arg(long, hide = true)]
+    report_time: bool,
+    /// What libtest wants before it takes `--report-time`.
+    #[arg(short = 'Z', hide = true, value_name = "FLAG")]
+    unstable: Vec<String>,
 }
 
 impl Options {
     fn wants(&self, name: &str) -> bool {
-        if self.filters.is_empty() {
-            return true;
-        }
+        self.filters.is_empty() || self.matches(&self.filters, name)
+    }
 
-        self.filters.iter().any(|filter| {
+    /// Whether `--skip` and `--ignored` leave this test in.
+    fn keeps<F: Fixture>(&self, test: &Test<F>) -> bool {
+        !self.matches(&self.skip, &test.name) && (!self.ignored || test.ignored.is_some())
+    }
+
+    fn matches(&self, filters: &[String], name: &str) -> bool {
+        filters.iter().any(|filter| {
             if self.exact {
                 name == filter
             } else {
@@ -2666,6 +2759,98 @@ mod selection_tests {
         assert!(ignored.is_empty());
     }
 
+    fn mixed() -> Suite<Nothing> {
+        let mut suite = Suite::new();
+        suite.add_ignored("module::quiet", never, (), None);
+        suite.add("module::runs", never, ());
+        suite.add("module::runs_too", never, ());
+        suite
+    }
+
+    /// **`--skip` and `--ignored` choose tests** as they do under libtest.
+    #[test]
+    fn skip_and_ignored_choose_tests() {
+        for (args, expected) in [
+            (&["--skip", "quiet"][..], &["runs", "runs_too"][..]),
+            (&["--skip", "runs"], &["quiet"]),
+            (&["--skip=quiet", "--skip=too"], &["runs"]),
+            (
+                &["--exact", "--skip", "module::runs"],
+                &["quiet", "runs_too"],
+            ),
+            (&["--skip", "too", "runs"], &["runs"]),
+            (&["--ignored"], &["quiet"]),
+            (&["--ignored", "--skip", "quiet"], &[]),
+        ] {
+            let options = Options::parse_from([&["e2e"], args].concat());
+            let kept = mixed()
+                .tests
+                .into_iter()
+                .filter(|test| options.wants(&test.name) && options.keeps(test))
+                .map(|test| test.name.replace("module::", ""))
+                .collect::<Vec<_>>();
+
+            assert_eq!(kept, expected, "{args:?}");
+        }
+
+        assert!(include_ignored(
+            &Options::parse_from(["e2e", "--ignored"]),
+            None,
+            false
+        ));
+        assert!(Options::try_parse_from(["e2e", "--ignored", "--include-ignored"]).is_err());
+    }
+
+    /// **Nothing left by `--skip` or `--ignored` passes**, so that either can be
+    /// given to a whole workspace; a filter that matches nothing still fails.
+    #[test]
+    fn skipping_every_test_passes() {
+        let run = |args: &[&str]| mixed().run_picked(Options::parse_from(args), None);
+
+        assert!(run(&["e2e", "--skip", "module"]).unwrap());
+        assert!(run(&["e2e", "--ignored", "runs"]).unwrap());
+        assert!(run(&["e2e", "--ignored", "missing"]).is_err());
+        assert!(run(&["e2e", "--skip", "runs", "missing"]).is_err());
+    }
+
+    /// Flags meant for libtest that change nothing here are taken.
+    #[test]
+    fn flags_of_libtest_are_taken() {
+        for args in [
+            &["e2e", "--no-capture"][..],
+            &["e2e", "--nocapture"],
+            &["e2e", "--color", "always"],
+            &["e2e", "--color=never"],
+            &["e2e", "-Z", "unstable-options", "--report-time"],
+            &["e2e", "-Zunstable-options", "--format=json"],
+        ] {
+            assert!(Options::try_parse_from(args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn every_flag_shown_in_the_help_is_described() {
+        for arg in Options::command().get_arguments() {
+            assert!(
+                arg.is_hide_set() || arg.is_positional() || arg.get_help().is_some(),
+                "{arg}"
+            );
+        }
+    }
+
+    /// **Two tests of one name are refused**, since a session would keep only
+    /// one of their outcomes.
+    #[test]
+    fn two_tests_of_one_name_are_refused() {
+        let mut suite = mixed();
+        suite.add_ignored("module::runs", never, (), None);
+
+        let error = suite
+            .try_run(Options::parse_from(["e2e", "--list"]))
+            .unwrap_err();
+        assert!(error.to_string().contains("module::runs"), "{error}");
+    }
+
     /// **A failed test declared ignored is picked up from its session**, which
     /// only a run asked to include it can have written.
     #[test]
@@ -2755,7 +2940,8 @@ mod selection_tests {
 /// word being a `bool` field of the fixture's `Setup` that is set for it.
 ///
 /// A test preceded by `#[ignore]`, or `#[ignore = "reason"]`, is left out of a
-/// run unless `--include-ignored` (or `E2E_INCLUDE_IGNORED`) asks for it; see
+/// run unless `--include-ignored` (or `E2E_INCLUDE_IGNORED`) or `--ignored`
+/// asks for it; see
 /// [`Suite::add_ignored`].
 ///
 /// ```ignore

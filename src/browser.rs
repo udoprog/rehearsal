@@ -467,6 +467,9 @@ pub(crate) struct RunOutcome<F> {
     pub(crate) result: Result<()>,
     pub(crate) fixture: Option<F>,
     pub(crate) warnings: Vec<anyhow::Error>,
+    /// How long the test took, its fixture's start included, and neither its
+    /// own cleanup nor that of the test before it.
+    pub(crate) took: Duration,
 }
 
 /// Start (or recycle) the fixture for one test, run it, and either keep the
@@ -480,6 +483,7 @@ pub(crate) async fn run_one<F: Fixture>(
 ) -> RunOutcome<F> {
     let mut warnings = Vec::new();
     let mut recycled_fixture = None;
+    let mut began = time::Instant::now();
 
     if let Some(mut prev) = kept {
         browser.driver.waiting.clear();
@@ -496,9 +500,12 @@ pub(crate) async fn run_one<F: Fixture>(
                 if let Err(error) = phase(Phase::FixtureQuit, prev.quit()).await {
                     warnings.push(error.context("quitting the previous fixture"));
                 }
+
+                began = time::Instant::now();
             }
             Err(error) => {
                 if let Some(mark) = browser.death(&error) {
+                    let took = began.elapsed();
                     let fixture_result = phase(Phase::FixtureQuit, prev.quit()).await;
                     let mut error = went_away(browser, mark, error);
 
@@ -510,6 +517,7 @@ pub(crate) async fn run_one<F: Fixture>(
                         result: Err(error),
                         fixture: None,
                         warnings,
+                        took,
                     };
                 }
 
@@ -518,6 +526,8 @@ pub(crate) async fn run_one<F: Fixture>(
                 if let Err(error) = phase(Phase::FixtureQuit, prev.quit()).await {
                     warnings.push(error.context("quitting the previous fixture"));
                 }
+
+                began = time::Instant::now();
             }
         }
     }
@@ -531,6 +541,7 @@ pub(crate) async fn run_one<F: Fixture>(
                     result: Err(error),
                     fixture: None,
                     warnings,
+                    took: began.elapsed(),
                 };
             }
         },
@@ -547,11 +558,14 @@ pub(crate) async fn run_one<F: Fixture>(
         Err(error) => Err(error),
     };
 
+    let took = began.elapsed();
+
     let Err(error) = result else {
         return RunOutcome {
             result: Ok(()),
             fixture: Some(fixture),
             warnings,
+            took,
         };
     };
 
@@ -568,6 +582,7 @@ pub(crate) async fn run_one<F: Fixture>(
             result: Err(error),
             fixture: None,
             warnings,
+            took,
         };
     }
 
@@ -582,6 +597,7 @@ pub(crate) async fn run_one<F: Fixture>(
         result: Err(anyhow!("{errors}")),
         fixture: None,
         warnings,
+        took,
     }
 }
 
