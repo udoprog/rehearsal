@@ -30,17 +30,8 @@ impl TestDriver {
 
     /// Dispatch a named key on a focused element, including keys WebDriver cannot encode.
     pub async fn press_key_on(&self, selector: &str, key: &str) -> Result<()> {
-        let script = "const at = document.querySelector(arguments[0]); \
-             if (!at) throw new Error('No element for keyboard press'); \
-             at.focus(); at.dispatchEvent(new KeyboardEvent('keydown', \
-             { key: arguments[1], bubbles: true, cancelable: true }));";
-        self.inner
-            .execute(
-                script,
-                vec![serde_json::json!(selector), serde_json::json!(key)],
-            )
-            .await?;
-        Ok(())
+        self.dispatch_key(selector, serde_json::json!({ "key": key }))
+            .await
     }
 
     /// **Press a key on one element with `control` held**, which is how undo,
@@ -58,21 +49,11 @@ impl TestDriver {
             _ => key.to_owned(),
         };
 
-        let script = "const at = document.querySelector(arguments[0]); \
-             if (at) { at.focus(); at.dispatchEvent(new KeyboardEvent('keydown', \
-             { key: arguments[1], code: arguments[2], ctrlKey: true, bubbles: true, cancelable: true })); }";
-
-        self.inner
-            .execute(
-                script,
-                vec![
-                    serde_json::json!(selector),
-                    serde_json::json!(key),
-                    serde_json::json!(code),
-                ],
-            )
-            .await?;
-        Ok(())
+        self.dispatch_key(
+            selector,
+            serde_json::json!({ "key": key, "code": code, "ctrlKey": true }),
+        )
+        .await
     }
 
     /// **Press a key on one element with shift held**, dispatched for the
@@ -80,15 +61,21 @@ impl TestDriver {
     pub async fn press_key_with_shift(&self, selector: &str, key: &str) -> Result<()> {
         tracing::trace!(selector, key, "Pressing a key with shift held");
 
+        self.dispatch_key(
+            selector,
+            serde_json::json!({ "key": key, "shiftKey": true }),
+        )
+        .await
+    }
+
+    async fn dispatch_key(&self, selector: &str, init: serde_json::Value) -> Result<()> {
         let script = "const at = document.querySelector(arguments[0]); \
-             if (at) { at.focus(); at.dispatchEvent(new KeyboardEvent('keydown', \
-             { key: arguments[1], shiftKey: true, bubbles: true, cancelable: true })); }";
+             if (!at) throw new Error('No element for keyboard press'); \
+             at.focus(); at.dispatchEvent(new KeyboardEvent('keydown', \
+             { ...arguments[1], bubbles: true, cancelable: true }));";
 
         self.inner
-            .execute(
-                script,
-                vec![serde_json::json!(selector), serde_json::json!(key)],
-            )
+            .execute(script, vec![serde_json::json!(selector), init])
             .await?;
         Ok(())
     }

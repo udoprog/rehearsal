@@ -1,7 +1,7 @@
 //! Carrying one element onto another, with the pointer or through the HTML
 //! drag handlers.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
 use crate::{TestDriver, TestElement};
 
@@ -65,6 +65,10 @@ impl TestDriver {
     }
 
     /// Carry one element onto another through its HTML drag handlers.
+    ///
+    /// As in a browser, the target is sent a `drop` only where the `dragover`
+    /// before it was cancelled (`preventDefault`). Where it was not, the drag
+    /// ends without one and this fails.
     pub async fn drag_onto(&self, from: &TestElement, to: &TestElement) -> Result<()> {
         tracing::trace!("Carrying one element onto another");
 
@@ -73,14 +77,21 @@ impl TestDriver {
                  new DragEvent(kind, \
                      { dataTransfer: data, bubbles: true, cancelable: true })); \
              fire(arguments[0], 'dragstart'); \
-             fire(arguments[1], 'dragover'); \
-             fire(arguments[1], 'drop'); \
-             fire(arguments[0], 'dragend');";
+             const taken = !fire(arguments[1], 'dragover'); \
+             if (taken) fire(arguments[1], 'drop'); \
+             fire(arguments[0], 'dragend'); \
+             return taken;";
 
-        self.inner
+        let taken = self
+            .inner
             .execute(script, vec![from.inner.to_json()?, to.inner.to_json()?])
             .await?;
 
+        ensure!(
+            taken.json().as_bool() == Some(true),
+            "the target did not take the drag: nothing cancelled its dragover, \
+             so a browser would not drop on it"
+        );
         Ok(())
     }
 

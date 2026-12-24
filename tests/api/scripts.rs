@@ -5,7 +5,7 @@
 
 use yew_e2e::prelude::*;
 
-use crate::{Page, Pages, eval, logged_exactly};
+use crate::{BRIEF, Page, Pages, eval, logged_exactly};
 
 pub const PAGE: Page = Page {
     name: "scripts",
@@ -171,6 +171,32 @@ pub async fn capture_clipboard_and_wait_copied(
     driver.wait_copied("copied text").await
 }
 
+pub async fn capture_clipboard_again_forgets_an_earlier_copy(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.capture_clipboard().await?;
+    driver.press_nth("[data-test=copy]", 0).await?;
+    driver.wait_copied("copied text").await?;
+
+    driver.capture_clipboard().await?;
+
+    // Nothing copied is not an empty text copied either.
+    for text in ["copied text", ""] {
+        let waited = driver
+            .wait_until_within(BRIEF, "a copy", async || {
+                driver.wait_copied(text).await.map(|()| true)
+            })
+            .await;
+        ensure!(waited.is_err(), "{text:?} was copied before the capture");
+    }
+
+    driver.press_nth("[data-test=copy]", 0).await?;
+    driver.wait_copied("copied text").await
+}
+
 pub async fn delay_websocket_sends_patches_and_restores_send(
     driver: &mut TestDriver,
     pages: &mut Pages,
@@ -195,10 +221,7 @@ pub async fn watch_mutations_counts_changes(
 ) -> Result<()> {
     pages.open(driver, &PAGE).await?;
 
-    ensure!(
-        driver.mutations().await? == (0, Vec::new()),
-        "counted before watching"
-    );
+    unwatched(driver).await?;
 
     let watched = driver.find_one_by("[data-test=watched]").await?;
     driver.watch_mutations(&watched).await?;
@@ -221,6 +244,33 @@ pub async fn watch_mutations_counts_changes(
     driver.press_nth("[data-test=remove]", 0).await?;
     let seen = mutations_reach(driver, 2).await?;
     ensure!(seen == ["redrawn", "removed"], "saw {seen:?}");
+    Ok(())
+}
+
+pub async fn mutations_refuses_a_page_loaded_again(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let watched = driver.find_one_by("[data-test=watched]").await?;
+    driver.watch_mutations(&watched).await?;
+    ensure!(driver.mutations().await? == (0, Vec::new()));
+
+    driver.reload().await?;
+    driver.press_nth("[data-test=mutate]", 0).await?;
+    unwatched(driver).await
+}
+
+/// [`TestDriver::mutations`] fails for want of a watch.
+async fn unwatched(driver: &TestDriver) -> Result<()> {
+    let Err(error) = driver.mutations().await else {
+        bail!("counted mutations in a page that is not watched");
+    };
+    ensure!(
+        format!("{error:#}").contains("no mutations are being counted"),
+        "the refusal said {error:#}"
+    );
     Ok(())
 }
 

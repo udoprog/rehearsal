@@ -349,6 +349,7 @@ mod suite {
             press_key_on_dispatches_any_named_key,
             press_key_with_ctrl_carries_the_code,
             press_key_with_shift_holds_shift,
+            press_key_with_ctrl_and_shift_refuse_a_missing_element,
             press_key_on_takes_quotes_as_given,
         },
         pointer::{
@@ -382,6 +383,7 @@ mod suite {
         },
         drag::{
             drag_onto_runs_the_whole_html_drag,
+            drag_onto_refuses_a_target_that_does_not_take_the_drag,
             drag_over_stops_short_of_the_drop,
             drag_off_leaves_the_target,
             external_files_drop_onto_a_target,
@@ -443,8 +445,10 @@ mod suite {
             watch_for_errors_hears_a_rejection,
             watch_for_errors_keeps_out_of_the_page_globals,
             capture_clipboard_and_wait_copied,
+            capture_clipboard_again_forgets_an_earlier_copy,
             delay_websocket_sends_patches_and_restores_send,
             watch_mutations_counts_changes,
+            mutations_refuses_a_page_loaded_again,
         },
         sockets::{
             hold_websocket_sends_holds_and_releases_in_order,

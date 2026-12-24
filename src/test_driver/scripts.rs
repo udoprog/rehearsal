@@ -12,9 +12,11 @@ impl TestDriver {
     ///
     /// Replaces `navigator.clipboard.writeText` so the text it is handed is
     /// kept on the page instead, where [`Self::wait_copied`] reads it. Lasts
-    /// until the page is next loaded.
+    /// until the page is next loaded. Capturing again forgets what was copied
+    /// before.
     pub async fn capture_clipboard(&self) -> Result<()> {
         let function = "() => { \
+             document.body.removeAttribute('data-copied'); \
              navigator.clipboard.writeText = async text => { \
                  document.body.setAttribute('data-copied', text); \
              }; \
@@ -77,7 +79,8 @@ impl TestDriver {
     /// [`Self::capture_clipboard`] is exactly `text`.
     pub async fn wait_copied(&self, text: &str) -> Result<()> {
         self.wait_until("the full text to be copied", async || {
-            Ok(self.find_one_by("body").await?.attr("data-copied").await? == text)
+            let body = self.find_one_by("body").await?;
+            Ok(body.inner.attr("data-copied").await?.as_deref() == Some(text))
         })
         .await
     }
@@ -213,15 +216,24 @@ impl TestDriver {
 
     /// How many changes [`Self::watch_mutations`] has seen, and what each was:
     /// its kind, the attribute where it was one, and the class of the node.
+    ///
+    /// Fails where the page has no watch: it was loaded again since, which
+    /// takes the watch with it, or was never watched.
     pub async fn mutations(&self) -> Result<(u64, Vec<String>)> {
         let value = self
             .inner
             .execute(
                 "const watch = window.__e2eMutations; \
-                 return watch ? [watch.count, watch.kinds] : [0, []];",
+                 return watch ? [watch.count, watch.kinds] : null;",
                 Vec::new(),
             )
             .await?;
+
+        ensure!(
+            !value.json().is_null(),
+            "no mutations are being counted in this page: it was loaded again \
+             since watch_mutations, or was never watched"
+        );
         Ok(serde_json::from_value(value.json().clone())?)
     }
 }

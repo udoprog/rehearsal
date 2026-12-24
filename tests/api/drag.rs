@@ -15,6 +15,7 @@ pub const PAGE: Page = Page {
 </style>
 <div data-test="card" draggable="true">card</div>
 <div data-test="bin">bin</div>
+<div data-test="shut">shut</div>
 "##,
     script: r##"
 const card = document.querySelector("[data-test=card]");
@@ -30,6 +31,8 @@ bin.addEventListener("drop", e => {
     const files = Array.from(e.dataTransfer.files, file => `${file.name}:${file.size}`);
     record(files.length ? `drop bin ${files.join(",")}` : "drop bin");
 });
+const shut = document.querySelector("[data-test=shut]");
+for (const type of ["dragover", "drop"]) shut.addEventListener(type, () => record(`${type} shut`));
 bin.addEventListener("pointerover", () => { if (!bin.dataset.pointer) { bin.dataset.pointer = "1"; record("pointer over bin"); } });
 "##,
 };
@@ -49,6 +52,26 @@ pub async fn drag_onto_runs_the_whole_html_drag(
         ["dragstart card", "dragover bin", "drop bin", "dragend card"],
     )
     .await
+}
+
+pub async fn drag_onto_refuses_a_target_that_does_not_take_the_drag(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let card = driver.find_one_by("[data-test=card]").await?;
+    let shut = driver.find_one_by("[data-test=shut]").await?;
+
+    let Err(error) = driver.drag_onto(&card, &shut).await else {
+        bail!("a target that cancels no dragover was dropped on");
+    };
+    ensure!(
+        format!("{error:#}").contains("did not take the drag"),
+        "the refusal said {error:#}"
+    );
+
+    logged_exactly(driver, ["dragstart card", "dragover shut", "dragend card"]).await
 }
 
 pub async fn drag_over_stops_short_of_the_drop(

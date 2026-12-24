@@ -102,6 +102,30 @@ pub async fn press_key_with_shift_holds_shift(
     logged_exactly(driver, ["keydown Tab shift @target"]).await
 }
 
+pub async fn press_key_with_ctrl_and_shift_refuse_a_missing_element(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    for result in [
+        driver.press_key_with_ctrl("[data-test=nothing]", "z").await,
+        driver
+            .press_key_with_shift("[data-test=nothing]", "Tab")
+            .await,
+    ] {
+        let Err(error) = result else {
+            bail!("a key was pressed on nothing");
+        };
+        ensure!(
+            format!("{error:#}").contains("No element for keyboard press"),
+            "{error:#}"
+        );
+    }
+
+    logged_exactly(driver, []).await
+}
+
 pub async fn press_key_on_takes_quotes_as_given(
     driver: &mut TestDriver,
     pages: &mut Pages,
