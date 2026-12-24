@@ -5,6 +5,7 @@
 use std::fmt::Write;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -188,18 +189,14 @@ impl Browser {
         })
     }
 
-    /// Clear per-test runner state held on the driver and its download directory.
-    fn clear_state(&self) -> Result<()> {
+    /// Clear per-test runner state held on the driver.
+    fn clear_state(&self) {
         self.driver.waiting.clear();
         self.driver.watching.store(false, Ordering::Relaxed);
         // A drag the last test left held is not this test's to let go of where
         // the pointer is: its release_all_input must not send a pointerup into
         // a page that never saw the press.
         self.driver.holding.set(false);
-        for file in std::fs::read_dir(self.driver.downloads.path())? {
-            std::fs::remove_file(file?.path())?;
-        }
-        Ok(())
     }
 
     /// Put the browser on a fresh tab, let `fixture` prepare it, then go to
@@ -209,7 +206,7 @@ impl Browser {
     /// WebDriver navigation leaves session history behind; long runs showed
     /// memory growth that closing the previous tab removed.
     async fn reset<F: Fixture>(&mut self, fixture: &mut F) -> Result<()> {
-        self.clear_state()?;
+        self.clear_state();
         phase(Phase::TabReset, async {
             let old = self.driver.inner.window().await?;
             let fresh = self.driver.inner.new_tab().await?;
@@ -217,6 +214,9 @@ impl Browser {
             self.driver.inner.switch_to_window(old).await?;
             self.driver.inner.close_window().await?;
             self.driver.inner.switch_to_window(fresh).await?;
+            // Only now that the page is gone, so that it cannot start another
+            // download into the emptied directory.
+            empty_dir(self.driver.downloads.path())?;
             self.driver.set_window_size(WINDOW.0, WINDOW.1).await
         })
         .await?;
@@ -229,7 +229,8 @@ impl Browser {
     /// Clear per-test runner state on a browser whose fixture was recycled,
     /// keeping the current tab and document.
     async fn reset_recycled(&mut self) -> Result<()> {
-        self.clear_state()?;
+        self.clear_state();
+        empty_dir(self.driver.downloads.path())?;
         phase(Phase::TabReset, async {
             self.driver.inner.enter_default_frame().await?;
             self.driver.set_window_size(WINDOW.0, WINDOW.1).await
@@ -274,6 +275,40 @@ impl Drop for Browser {
         // `leak` marks the shared session as already quit; it leaks no memory.
         // Our Driver owns process teardown, including cancellation and crashes.
         let _ = self.driver.inner.clone().leak();
+    }
+}
+
+/// Remove everything in the download directory `path`, following no symlink out
+/// of it. The browser may still be renaming or removing a partial download, so
+/// an entry that is already gone is not an error.
+fn empty_dir(path: &Path) -> Result<()> {
+    let emptying = || format!("emptying the download directory {}", path.display());
+
+    for entry in std::fs::read_dir(path).with_context(emptying)? {
+        let entry = entry.with_context(emptying)?;
+        gone(remove(&entry))
+            .with_context(|| format!("removing {}", entry.path().display()))
+            .with_context(emptying)?;
+    }
+
+    Ok(())
+}
+
+/// Remove one entry of a directory, whatever it is.
+fn remove(entry: &std::fs::DirEntry) -> std::io::Result<()> {
+    // The type of the entry itself: a symlink to a directory is not one.
+    if entry.file_type()?.is_dir() {
+        std::fs::remove_dir_all(entry.path())
+    } else {
+        std::fs::remove_file(entry.path())
+    }
+}
+
+/// The result of removing something, which may be gone already.
+fn gone(removed: std::io::Result<()>) -> std::io::Result<()> {
+    match removed {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
     }
 }
 
@@ -644,7 +679,57 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> &str {
 mod browser_tests {
     use anyhow::{Context, Result, ensure};
 
-    use super::{Browser, write_chain};
+    use super::{Browser, empty_dir, gone, remove, write_chain};
+
+    /// Whatever a test left among its downloads is removed, and nothing that a
+    /// symlink there points at.
+    #[test]
+    fn a_download_directory_is_emptied_of_everything() -> Result<()> {
+        let outside = tempfile::tempdir()?;
+        std::fs::write(outside.path().join("kept.txt"), b"kept")?;
+
+        let downloads = tempfile::tempdir()?;
+        let path = downloads.path();
+        std::fs::write(path.join("saved.json"), b"{}")?;
+        std::fs::create_dir_all(path.join("folder/nested"))?;
+        std::fs::write(path.join("folder/nested/file.txt"), b"old")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), path.join("link"))?;
+
+        empty_dir(path)?;
+
+        assert_eq!(std::fs::read_dir(path)?.count(), 0);
+        assert!(outside.path().join("kept.txt").is_file());
+        Ok(())
+    }
+
+    /// A partial download the browser took away after it was listed is as good
+    /// as removed.
+    #[test]
+    fn a_download_that_is_already_gone_is_not_an_error() -> Result<()> {
+        let downloads = tempfile::tempdir()?;
+        std::fs::write(downloads.path().join("file.part"), b"half")?;
+        let entry = std::fs::read_dir(downloads.path())?
+            .next()
+            .context("the partial download")??;
+        std::fs::remove_file(entry.path())?;
+
+        gone(remove(&entry))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_download_directory_that_cannot_be_emptied_is_named() -> Result<()> {
+        let downloads = tempfile::tempdir()?;
+        let missing = downloads.path().join("missing");
+
+        let error = empty_dir(&missing).unwrap_err();
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "{error:#}"
+        );
+        Ok(())
+    }
 
     /// A failure reads as its label and message, then each cause on a line
     /// of its own.
