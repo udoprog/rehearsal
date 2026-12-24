@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::blocking::{Client, ClientBuilder, Response};
+use reqwest::{Client, Response};
+use tokio::runtime::Runtime;
 
 use crate::driver::Engine;
 
@@ -91,42 +92,65 @@ pub(crate) fn fetch(engine: Engine) -> Result<PathBuf> {
 
     tracing::info!("Chrome {installed} is installed; looking for a chromedriver for {build}");
 
-    let client = client()?;
-    let url = download_url(&client, platform, &build, &installed)?;
-
-    tracing::info!("Fetching {url}");
-
-    let archive = client
-        .get(&url)
-        .send()
-        .and_then(Response::error_for_status)
-        .with_context(|| anyhow!("Fetching {url}"))?
-        .bytes()
-        .with_context(|| anyhow!("Reading {url}"))?;
-
     let at = cache_path(&crate::dist::target_dir()?, engine, &build);
 
-    extract(&archive, engine.driver(), &at)?;
+    let downloads = Downloads::new(IDLE_TIMEOUT)?;
+    let url = download_url(&downloads, INDEX, platform, &build, &installed)?;
+    download(&downloads, &url, engine.driver(), &at)?;
 
     tracing::info!("chromedriver {installed} is at {}", at.display());
 
     Ok(at)
 }
 
-/// The client that everything is fetched with.
-///
-/// Built from the asynchronous builder because only that one can limit the time
-/// between reads. The blocking client's own timeout, 30 seconds by default,
-/// covers the whole body, which a slow connection does not get through.
-fn client() -> Result<Client> {
-    let builder = reqwest::ClientBuilder::new()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(IDLE_TIMEOUT);
+/// Fetch the archive at `url` and put the `name` it holds at `at`.
+fn download(downloads: &Downloads, url: &str, name: &str, at: &Path) -> Result<()> {
+    tracing::info!("Fetching {url}");
+    extract(&downloads.get(url)?, name, at)
+}
 
-    ClientBuilder::from(builder)
-        .timeout(None)
-        .build()
-        .context("Building the client to fetch a driver with")
+/// What everything is fetched with.
+///
+/// The asynchronous client on a runtime of its own, rather than the blocking
+/// client: that one cannot limit the time between reads, only how long a whole
+/// download takes, which a slow connection may exceed.
+struct Downloads {
+    runtime: Runtime,
+    client: Client,
+}
+
+impl Downloads {
+    fn new(idle_timeout: Duration) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("Building the runtime to fetch a driver on")?;
+
+        let client = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(idle_timeout)
+            .build()
+            .context("Building the client to fetch a driver with")?;
+
+        Ok(Self { runtime, client })
+    }
+
+    fn get(&self, url: &str) -> Result<Vec<u8>> {
+        self.runtime.block_on(async {
+            let body = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .and_then(Response::error_for_status)
+                .with_context(|| anyhow!("Fetching {url}"))?
+                .bytes()
+                .await
+                .with_context(|| anyhow!("Reading {url}"))?;
+
+            Ok(body.into())
+        })
+    }
 }
 
 /// Pull the one file out of the archive and put it where it belongs.
@@ -366,14 +390,15 @@ fn build_of(version: &str) -> Result<String> {
 }
 
 /// Ask Chrome for Testing where the chromedriver for this build is.
-fn download_url(client: &Client, platform: &str, build: &str, installed: &str) -> Result<String> {
-    let index: serde_json::Value = client
-        .get(INDEX)
-        .send()
-        .and_then(Response::error_for_status)
-        .with_context(|| anyhow!("Fetching {INDEX}"))?
-        .json()
-        .with_context(|| anyhow!("Reading {INDEX}"))?;
+fn download_url(
+    downloads: &Downloads,
+    index: &str,
+    platform: &str,
+    build: &str,
+    installed: &str,
+) -> Result<String> {
+    let index: serde_json::Value = serde_json::from_slice(&downloads.get(index)?)
+        .with_context(|| anyhow!("Reading {index}"))?;
 
     let entry = index
         .get("builds")
@@ -409,12 +434,17 @@ fn download_url(client: &Client, platform: &str, build: &str, installed: &str) -
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Write};
+    use std::io::{Cursor, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::path::Path;
+    use std::time::Duration;
 
     use zip::write::SimpleFileOptions;
 
-    use super::{build_of, cache_path, extract, is_version, older, platform};
+    use super::{
+        Downloads, IDLE_TIMEOUT, build_of, cache_path, download, download_url, extract, is_version,
+        older, platform,
+    };
     use crate::driver::Engine;
 
     /// A zip laid out the way Chrome for Testing lays out its own.
@@ -457,6 +487,86 @@ mod tests {
         );
 
         assert_ne!(at, cache_path(target, Engine::Chrome, "152.0.7977"));
+    }
+
+    /// Answer one request with the head of `body`, and with the rest of it a
+    /// moment later: it has to be waited for, as over a network.
+    fn serve(listener: &TcpListener, body: &[u8], rest: bool) -> TcpStream {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        assert_ne!(stream.read(&mut request).unwrap(), 0);
+
+        let (head, tail) = body.split_at(body.len() / 2);
+        let length = body.len();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.write_all(head).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        if rest {
+            stream.write_all(tail).unwrap();
+        }
+
+        stream
+    }
+
+    /// From the index to the driver in its place, called as the runner does:
+    /// with no runtime around it.
+    #[test]
+    fn a_driver_is_fetched_by_way_of_the_index() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+
+        let index = serde_json::json!({ "builds": { "151.0.7922": { "downloads": {
+            "chromedriver": [
+                { "platform": "win64", "url": "http://127.0.0.1:0/another" },
+                { "platform": "linux64", "url": format!("{address}/archive") },
+            ],
+        } } } })
+        .to_string();
+        let zip = archive(&[("chromedriver-linux64/chromedriver", b"the driver")]);
+
+        let server = std::thread::spawn(move || {
+            serve(&listener, index.as_bytes(), true);
+            serve(&listener, &zip, true);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("e2e").join("chromedriver-151.0.7922");
+
+        let downloads = Downloads::new(IDLE_TIMEOUT).unwrap();
+        let url = download_url(
+            &downloads,
+            &format!("{address}/index"),
+            "linux64",
+            "151.0.7922",
+            "151.0.7922.1",
+        )
+        .unwrap();
+        download(&downloads, &url, "chromedriver", &at).unwrap();
+
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&at).unwrap(), b"the driver");
+    }
+
+    /// A server that goes quiet part way ends the download, rather than the
+    /// run waiting on it for ever.
+    #[test]
+    fn a_download_that_goes_quiet_is_given_up_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/driver", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || serve(&listener, b"the driver", false));
+
+        let downloads = Downloads::new(Duration::from_millis(200)).unwrap();
+        let error = format!("{:#}", downloads.get(&url).unwrap_err());
+
+        // Open until here, so it is the quiet that ended it.
+        drop(server.join().unwrap());
+        assert!(error.starts_with(&format!("Reading {url}")), "{error}");
+        assert!(error.contains("timed out"), "{error}");
     }
 
     /// The driver comes out of its subdirectory in the archive, executable,
