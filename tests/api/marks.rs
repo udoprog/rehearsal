@@ -1,8 +1,12 @@
 //! `mark_page`, `page_kept`, `mark` and `kept_marked`.
 
+use std::cell::Cell;
+use std::time::Instant;
+
+use anyhow::Error;
 use yew_e2e::prelude::*;
 
-use crate::{Page, Pages, logged};
+use crate::{BRIEF, Page, Pages, eval, logged};
 
 pub const PAGE: Page = Page {
     name: "marks",
@@ -10,7 +14,6 @@ pub const PAGE: Page = Page {
 <ul data-test="items"><li>one</li><li>two</li><li>three</li></ul>
 <button data-test="retext">Retext</button>
 <button data-test="replace">Replace</button>
-<button data-test="churn">Churn</button>
 <button data-test="route">Route</button>
 "##,
     script: r##"
@@ -25,13 +28,6 @@ document.querySelector("[data-test=replace]").addEventListener("click", () => {
     copy.textContent = last.textContent;
     last.replaceWith(copy);
     record("replaced");
-});
-document.querySelector("[data-test=churn]").addEventListener("click", () => {
-    const until = performance.now() + 500;
-    const timer = setInterval(() => {
-        for (const item of Array.from(items.children)) item.replaceWith(item.cloneNode(true));
-        if (performance.now() >= until) clearInterval(timer);
-    }, 1);
 });
 document.querySelector("[data-test=route]").addEventListener("click", () => {
     history.pushState(null, "", "/marks?routed=1");
@@ -94,21 +90,69 @@ pub async fn kept_marked_counts_elements_a_render_kept(
     Ok(())
 }
 
-/// Elements replaced again and again go stale between being found and being
-/// handed to the page.
+/// Run `count` while the elements it looks for are replaced again and again.
+///
+/// The browser takes one command at a time, in order, and there is always a
+/// replacement waiting its turn: one comes between finding the elements and
+/// handing them back, so `count` can only answer by looking again once they
+/// are left alone.
+async fn while_replaced(
+    driver: &TestDriver,
+    count: impl Future<Output = Result<usize>>,
+) -> Result<usize> {
+    let until = Instant::now() + BRIEF;
+    let left_alone = Cell::new(false);
+
+    let replace = async || {
+        while Instant::now() < until {
+            eval(
+                driver,
+                "for (const item of document.querySelectorAll('[data-test=items] li')) \
+                     item.replaceWith(item.cloneNode(true));",
+            )
+            .await?;
+        }
+
+        Ok::<_, Error>(())
+    };
+
+    let (counted, _) = tokio::try_join!(
+        async {
+            let counted = count.await?;
+            ensure!(
+                left_alone.get(),
+                "answered {counted} without meeting a stale element"
+            );
+            Ok(counted)
+        },
+        async {
+            tokio::try_join!(replace(), replace())?;
+            left_alone.set(true);
+            Ok(())
+        }
+    )?;
+
+    Ok(counted)
+}
+
 pub async fn mark_and_kept_marked_look_again_after_a_stale_element(
     driver: &mut TestDriver,
     pages: &mut Pages,
 ) -> Result<()> {
     pages.open(driver, &PAGE).await?;
 
-    driver.press_nth("[data-test=churn]", 0).await?;
-    let marked = driver.mark("[data-test=items] li").await?;
-    ensure!(marked == 3, "marked {marked}");
+    let items = "[data-test=items] li";
 
-    driver.press_nth("[data-test=churn]", 0).await?;
-    let kept = driver.kept_marked("[data-test=items] li").await?;
-    ensure!(kept <= 3, "kept {kept}");
+    let marked = while_replaced(driver, driver.mark(items)).await?;
+    ensure!(marked == 3, "marked {marked}");
+    let kept = driver.kept_marked(items).await?;
+    ensure!(
+        kept == 3,
+        "of the elements left in the page, {kept} are marked"
+    );
+
+    let kept = while_replaced(driver, driver.kept_marked(items)).await?;
+    ensure!(kept == 0, "replacing every element kept {kept}");
     Ok(())
 }
 
