@@ -115,7 +115,7 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 /// The target directory `exe` was built in, where cargo built it as a test and
 /// it is still where cargo put it.
 fn built_in(exe: &Path) -> Option<PathBuf> {
-    let profile = profile_dir(exe)?;
+    let profile = TestExe::parse(exe)?.profile;
 
     // A separate `build.build-dir` holds the executable but not this file.
     // Older versions of cargo, such as 1.95, write it there too, and that
@@ -134,29 +134,68 @@ fn built_in(exe: &Path) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
-/// The profile's directory for a test executable, which cargo names
-/// `<name>-<hash>` and puts in `<profile>/deps`, or in newer versions, such as
-/// 1.100, in `<profile>/build/<package>/<hash>/out`.
-fn profile_dir(exe: &Path) -> Option<&Path> {
-    let (_, hash) = exe.file_stem()?.to_str()?.rsplit_once('-')?;
+/// A test executable, known by where cargo puts it: `<name>-<hash>` in
+/// `<profile>/deps`, or in newer versions, such as 1.100, in
+/// `<profile>/build/<package>/<hash>/out`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct TestExe<'a> {
+    /// The target's name, without the hash.
+    pub(crate) name: &'a str,
+    profile: &'a Path,
+    /// `<profile>/build/<package>/<hash>`, in the newer versions.
+    unit: Option<&'a Path>,
+}
 
-    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+impl<'a> TestExe<'a> {
+    pub(crate) fn parse(exe: &'a Path) -> Option<Self> {
+        let (name, hash) = split_hash(exe.file_stem()?.to_str()?)?;
+        let dir = exe.parent()?;
+
+        if dir.file_name()? == "deps" {
+            return Some(Self {
+                name,
+                profile: dir.parent()?,
+                unit: None,
+            });
+        }
+
+        let unit = dir.parent()?;
+        let build = unit.parent()?.parent()?;
+
+        let laid_out =
+            dir.file_name()? == "out" && unit.file_name()? == hash && build.file_name()? == "build";
+
+        if !laid_out {
+            return None;
+        }
+
+        Some(Self {
+            name,
+            profile: build.parent()?,
+            unit: Some(unit),
+        })
     }
 
-    let dir = exe.parent()?;
-
-    if dir.file_name()? == "deps" {
-        return dir.parent();
+    /// Whether this is an example built by `cargo test`. The newer versions put
+    /// one where they put an integration test, and only the name of its
+    /// fingerprint tells them apart.
+    pub(crate) fn is_example(&self) -> bool {
+        self.unit.is_some_and(|unit| {
+            unit.join("fingerprint")
+                .join(format!("test-example-{}", self.name))
+                .is_file()
+        })
     }
+}
 
-    let unit = dir.parent()?;
-    let build = unit.parent()?.parent()?;
-
-    let laid_out =
-        dir.file_name()? == "out" && unit.file_name()? == hash && build.file_name()? == "build";
-
-    if laid_out { build.parent() } else { None }
+/// `name` split at the `-<hash>` cargo appends to what it builds: sixteen
+/// lowercase hex digits. Anything else after the last `-` is part of the name.
+pub(crate) fn split_hash(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once('-').filter(|(name, hash)| {
+        !name.is_empty()
+            && hash.len() == 16
+            && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// The workspace root: the nearest directory above the package under test
@@ -401,8 +440,8 @@ mod tests {
     use tokio::time::{Instant, sleep};
 
     use super::{
-        Tool, build_command, builder, built_in, choose_target, declares_workspace, is_root,
-        package, profile_dir, run, search, target_dir,
+        TestExe, Tool, build_command, builder, built_in, choose_target, declares_workspace,
+        is_root, package, run, search, split_hash, target_dir,
     };
     use crate::{Config, Frontend};
 
@@ -519,19 +558,17 @@ mod tests {
         }
     }
 
-    /// Both places cargo puts a test executable name the profile's directory,
-    /// and an executable anywhere else names nothing.
+    /// Both places cargo puts a test executable name its target and the
+    /// profile's directory, and an executable anywhere else names nothing.
     #[test]
     fn a_test_executable_is_known_by_where_cargo_puts_it() {
         for exe in [
             "/w/target/debug/deps/api-5d4aace97df90d4a",
             "/w/target/debug/build/app/5d4aace97df90d4a/out/api-5d4aace97df90d4a",
         ] {
-            assert_eq!(
-                profile_dir(Path::new(exe)),
-                Some(Path::new("/w/target/debug")),
-                "{exe}"
-            );
+            let found = TestExe::parse(Path::new(exe)).expect(exe);
+            assert_eq!(found.name, "api", "{exe}");
+            assert_eq!(found.profile, Path::new("/w/target/debug"), "{exe}");
         }
 
         for exe in [
@@ -543,7 +580,26 @@ mod tests {
             "/deps",
             "/",
         ] {
-            assert_eq!(profile_dir(Path::new(exe)), None, "{exe}");
+            assert_eq!(TestExe::parse(Path::new(exe)), None, "{exe}");
+        }
+    }
+
+    #[test]
+    fn only_a_cargo_hash_is_split_off() {
+        let hash = "5d4aace97df90d4a";
+        assert_eq!(split_hash("api-5d4aace97df90d4a"), Some(("api", hash)));
+        assert_eq!(
+            split_hash("my-suite-5d4aace97df90d4a"),
+            Some(("my-suite", hash))
+        );
+
+        for name in [
+            "static_page",
+            "my-suite",
+            "api-5D4AACE97DF90D4A",
+            "-5d4aace97df90d4a",
+        ] {
+            assert_eq!(split_hash(name), None, "{name}");
         }
     }
 

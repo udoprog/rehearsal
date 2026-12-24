@@ -16,6 +16,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::Fixture;
+use crate::dist::{TestExe, split_hash};
 use crate::driver::Engine;
 use crate::sessions::{self, Outcome};
 
@@ -2344,10 +2345,10 @@ fn program() -> String {
 /// A suite is one target of its package, so a bare `cargo test -p` would
 /// hand `--last-session` to every other test binary as well -- the lib's
 /// libtest among them, which rejects it. The target is read back from where
-/// cargo put the executable: an integration test lands in `deps` as
-/// `<name>-<hash>`, and an example in `examples`, as `<name>-<hash>` when
-/// built by `cargo test` and as a bare `<name>` when built by `cargo run`.
-/// When neither holds, or cargo did not start this run, the executable itself
+/// cargo put the executable: see [`TestExe`] for tests, and for the examples
+/// newer versions of cargo put among them. Other examples are in `examples`, as
+/// `<name>-<hash>` when built by `cargo test` and as a bare `<name>` when built
+/// by `cargo run`. When neither holds, or cargo did not start this run, the executable itself
 /// is the one command sure to run this suite and nothing else.
 fn rerun_hint(package: Option<&str>, exe: Option<&std::path::Path>) -> String {
     const FLAG: &str = "--last-session";
@@ -2356,41 +2357,32 @@ fn rerun_hint(package: Option<&str>, exe: Option<&std::path::Path>) -> String {
         return format!("{} {FLAG}", program());
     };
 
-    let kind = exe
-        .parent()
-        .and_then(|dir| dir.file_name())
-        .and_then(|dir| dir.to_str());
-
-    let target = exe
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .map(strip_hash)
-        .filter(|name| !name.is_empty());
-
-    match (package, kind, target) {
-        (Some(package), Some("deps"), Some(target)) => {
-            format!("cargo test -p {package} --test {target} -- {FLAG}")
+    let command = package.and_then(|package| {
+        if let Some(example) = example_name(exe) {
+            return Some(format!(
+                "cargo run -p {package} --example {example} -- {FLAG}"
+            ));
         }
-        (Some(package), Some("examples"), Some(target)) => {
-            format!("cargo run -p {package} --example {target} -- {FLAG}")
-        }
-        _ => format!("{} {FLAG}", exe.display()),
-    }
+
+        let test = TestExe::parse(exe)?.name;
+        Some(format!("cargo test -p {package} --test {test} -- {FLAG}"))
+    });
+
+    command.unwrap_or_else(|| format!("{} {FLAG}", exe.display()))
 }
 
-/// `name` without the `-<hash>` cargo appends to what it builds: sixteen
-/// lowercase hex digits. Anything else after the last `-` is part of the name.
-fn strip_hash(name: &str) -> &str {
-    match name.rsplit_once('-') {
-        Some((base, hash))
-            if !base.is_empty()
-                && hash.len() == 16
-                && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            base
-        }
-        _ => name,
+/// The example `exe` was built from, if it is one.
+fn example_name(exe: &std::path::Path) -> Option<&str> {
+    if let Some(test) = TestExe::parse(exe) {
+        return test.is_example().then_some(test.name);
     }
+
+    if exe.parent()?.file_name()? != "examples" {
+        return None;
+    }
+
+    let stem = exe.file_stem()?.to_str()?;
+    Some(split_hash(stem).map_or(stem, |(name, _)| name))
 }
 
 #[cfg(test)]
@@ -2413,24 +2405,37 @@ mod undrivable_tests {
 mod rerun_hint_tests {
     use std::path::Path;
 
-    use super::{rerun_hint, strip_hash};
-
-    #[test]
-    fn strips_only_a_cargo_hash() {
-        assert_eq!(strip_hash("api-5d4aace97df90d4a"), "api");
-        assert_eq!(strip_hash("my-suite-5d4aace97df90d4a"), "my-suite");
-        assert_eq!(strip_hash("static_page"), "static_page");
-        assert_eq!(strip_hash("my-suite"), "my-suite");
-        assert_eq!(strip_hash("api-5D4AACE97DF90D4A"), "api-5D4AACE97DF90D4A");
-        assert_eq!(strip_hash("-5d4aace97df90d4a"), "-5d4aace97df90d4a");
-    }
+    use super::rerun_hint;
 
     #[test]
     fn an_integration_test_is_named_with_test() {
-        let exe = Path::new("/w/target/debug/deps/api-5d4aace97df90d4a");
+        for exe in [
+            "/w/target/debug/deps/api-5d4aace97df90d4a",
+            "/w/target/debug/build/yew-e2e/5d4aace97df90d4a/out/api-5d4aace97df90d4a",
+        ] {
+            assert_eq!(
+                rerun_hint(Some("yew-e2e"), Some(Path::new(exe))),
+                "cargo test -p yew-e2e --test api -- --last-session"
+            );
+        }
+    }
+
+    /// **An example built by `cargo test` is not a test**, though newer
+    /// versions of cargo put it where they put one.
+    #[test]
+    fn an_example_beside_the_tests_is_told_by_its_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("debug/build/yew-e2e/5d4aace97df90d4a");
+        let fingerprint = unit.join("fingerprint");
+        std::fs::create_dir_all(&fingerprint).unwrap();
+        std::fs::write(fingerprint.join("test-example-static_page"), "").unwrap();
+
         assert_eq!(
-            rerun_hint(Some("yew-e2e"), Some(exe)),
-            "cargo test -p yew-e2e --test api -- --last-session"
+            rerun_hint(
+                Some("yew-e2e"),
+                Some(&unit.join("out/static_page-5d4aace97df90d4a"))
+            ),
+            "cargo run -p yew-e2e --example static_page -- --last-session"
         );
     }
 
