@@ -26,6 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::Engine;
+use crate::output::say_error;
 
 /// How often a waiting browser asks again for a slot. Tests take seconds, so
 /// this is well below anything a run would notice.
@@ -155,7 +156,7 @@ impl Budget {
             return Ok(slot);
         }
 
-        eprintln!(
+        say_error!(
             "waiting for a browser slot: all {} in {} are held by yew-e2e runs \
              on this machine (--max-browsers, E2E_MAX_BROWSERS)",
             self.size,
@@ -169,7 +170,7 @@ impl Budget {
             tokio::time::sleep(POLL).await;
 
             if let Some(slot) = self.try_acquire()? {
-                eprintln!("got a browser slot after {}s", started.elapsed().as_secs());
+                say_error!("got a browser slot after {}s", started.elapsed().as_secs());
                 return Ok(slot);
             }
 
@@ -192,7 +193,7 @@ impl Budget {
 
             if announced.elapsed() >= ANNOUNCE {
                 announced = tokio::time::Instant::now();
-                eprintln!(
+                say_error!(
                     "still waiting for a browser slot ({}s, {} in {})",
                     waited.as_secs(),
                     self.size,

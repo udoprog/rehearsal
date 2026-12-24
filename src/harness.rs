@@ -18,6 +18,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use crate::Fixture;
 use crate::dist::{TestExe, split_hash};
 use crate::driver::Engine;
+use crate::output::{say, say_error};
 use crate::sessions::{self, Outcome};
 
 /// One test's own future, borrowing the browser and the fixture it was handed.
@@ -258,7 +259,7 @@ impl<F: Fixture> Suite<F> {
             Ok(true) => 0,
             Ok(false) => 1,
             Err(error) => {
-                eprintln!("error: {error:?}");
+                say_error!("error: {error:?}");
                 2
             }
         };
@@ -369,7 +370,7 @@ impl<F: Fixture> Suite<F> {
             // caller parsing it sees every test; what is ignored, and why, is
             // commentary beside it.
             for test in &chosen {
-                println!("{}: test", test.name);
+                say!("{}: test", test.name);
 
                 if let Some(ignored) = &test.ignored {
                     _ = writeln!(prose, "{}: {}", test.name, ignored.said());
@@ -399,10 +400,10 @@ impl<F: Fixture> Suite<F> {
         // under libtest, and one that needs no browser.
         if chosen.is_empty() {
             for (name, ignored) in &ignored {
-                println!("test {name} ... {}", ignored.said());
+                say!("test {name} ... {}", ignored.said());
             }
 
-            println!(
+            say!(
                 "\ntest result: ok. 0 passed; 0 failed; {} ignored; 0 not run",
                 ignored.len()
             );
@@ -533,7 +534,7 @@ async fn drive<F: Fixture>(
 
     let session = sessions::Session::new(tests.iter().map(|test| test.name.clone()));
 
-    println!(
+    say!(
         "running {total} test{} as {}",
         if total == 1 { "" } else { "s" },
         session.name
@@ -542,7 +543,7 @@ async fn drive<F: Fixture>(
     // Ignored tests are not part of the session: they were never meant to
     // run, so `--last-session` has nothing to pick up of them.
     for (name, ignored) in &ignored {
-        println!("test {name} ... {}", ignored.said());
+        say!("test {name} ... {}", ignored.said());
     }
 
     let queue = Rc::new(RefCell::new(VecDeque::from(tests)));
@@ -566,7 +567,7 @@ async fn drive<F: Fixture>(
 
         while let Some(result) = workers.next().await {
             if let Err(error) = result {
-                eprintln!("a worker gave up: {error:?}");
+                say_error!("a worker gave up: {error:?}");
                 gave_up.get_or_insert(error);
             }
         }
@@ -603,35 +604,36 @@ async fn drive<F: Fixture>(
     session.whole = !cancel.stopped();
 
     let elapsed = started.elapsed();
+    let saved = session.save();
 
     if !failures.is_empty() {
-        println!("\nfailures:\n");
+        say!("\nfailures:\n");
 
         for (name, error) in &failures {
             let mut report = String::new();
             _ = write!(report, "{error:?}");
 
-            println!("---- {name} ----");
+            say!("---- {name} ----");
 
             for line in report.lines() {
-                println!("    {line}");
+                say!("    {line}");
             }
 
-            println!();
+            say!("");
         }
 
-        println!("failures:");
+        say!("failures:");
 
         for (name, _) in &failures {
-            println!("    {name}");
+            say!("    {name}");
         }
     }
 
     if !warnings.is_empty() {
-        println!("\nwarnings:");
+        say!("\nwarnings:");
 
         for warning in &warnings {
-            println!("    {warning:#}");
+            say!("    {warning:#}");
         }
     }
 
@@ -639,7 +641,7 @@ async fn drive<F: Fixture>(
 
     let (_, _, missed) = session.counts();
 
-    println!(
+    say!(
         "\ntest result: {}. {passed} passed; {} failed; {} ignored; {missed} not run; finished in \
          {:.2}s",
         if ok { "ok" } else { "FAILED" },
@@ -660,12 +662,12 @@ async fn drive<F: Fixture>(
             .collect::<Vec<_>>()
             .join(", ");
 
-        println!("slowest: {said}");
+        say!("slowest: {said}");
     }
 
-    match session.save() {
-        Ok(path) => println!("session {} written to {}", session.name, path.display()),
-        Err(error) => eprintln!("the session could not be written: {error:?}"),
+    match saved {
+        Ok(path) => say!("session {} written to {}", session.name, path.display()),
+        Err(error) => say_error!("the session could not be written: {error:?}"),
     }
 
     if !ok {
@@ -673,7 +675,7 @@ async fn drive<F: Fixture>(
         let exe = std::env::current_exe()
             .ok()
             .or_else(|| std::env::args_os().next().map(std::path::PathBuf::from));
-        println!(
+        say!(
             "run the rest with: {}",
             rerun_hint(package.as_deref(), exe.as_deref())
         );
@@ -793,23 +795,17 @@ async fn supervise<T>(
             answer = work.as_mut() => return Some(answer),
             () = signal() => match cancel.since() {
                 None => {
-                    say(format_args!("\n{interrupted}"));
+                    say!("\n{interrupted}");
                     cancel.stop();
                 }
                 Some(since) if since < SAME_REQUEST => {}
                 Some(_) => {
-                    say(format_args!("\ninterrupted again: ending the run now"));
+                    say!("\ninterrupted again: ending the run now");
                     return None;
                 }
             },
         }
     }
-}
-
-/// Print a line where somebody may no longer be reading: `println!` panics once
-/// the terminal is closed.
-fn say(line: std::fmt::Arguments<'_>) {
-    _ = writeln!(std::io::stdout(), "{line}");
 }
 
 /// Set when the run is asked to stop, and what a worker waits on to hear it.
@@ -909,24 +905,28 @@ impl Report {
             Ok(()) => {
                 self.passed += 1;
                 self.session.record(&name, Outcome::Passed, None, seconds);
-                println!("test {name} ... ok");
+                say!("test {name} ... ok");
             }
             Err(error) => {
                 self.session
                     .record(&name, Outcome::Failed, Some(format!("{error:?}")), seconds);
-                println!("test {name} ... FAILED");
+                say!("test {name} ... FAILED");
                 self.failures.push((name, error));
             }
         }
 
         if let Some(timings) = timings {
-            print!("{}", crate::timings::render(&timings));
+            let rendered = crate::timings::render(&timings);
+
+            for line in rendered.lines() {
+                say!("{line}");
+            }
         }
     }
 
     /// Say something that went wrong around the tests without failing any.
     fn warn(&mut self, warning: anyhow::Error) {
-        println!("warning: {warning:#}");
+        say!("warning: {warning:#}");
         self.warnings.push(warning);
     }
 }
@@ -1090,9 +1090,7 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
                         continue;
                     }
                     None => {
-                        say(format_args!(
-                            "test {name} ... cut short during browser startup"
-                        ));
+                        say!("test {name} ... cut short during browser startup");
                         break;
                     }
                 }
@@ -1130,7 +1128,7 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
         };
 
         let Some(mut outcome) = finished else {
-            println!("test {name} ... cut short");
+            say!("test {name} ... cut short");
             retire(&report, open, "after an interrupted test").await;
             break;
         };
@@ -1334,7 +1332,7 @@ mod lifecycle_tests {
             queue
                 .borrow()
                 .iter()
-                .map(|test| &test.name[..])
+                .map(|test| test.name.as_str())
                 .collect::<Vec<_>>(),
             ["first", "second"]
         );
@@ -2151,7 +2149,8 @@ mod lifecycle_tests {
 /// that second copy to run the child half instead of the real test body; the
 /// parent half sends the signal and reads the child's own report of what
 /// happened over its stdout.
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod signal_tests {
     use std::io::{BufRead, Write as _};
     use std::process::{Command, Stdio};
@@ -2740,7 +2739,9 @@ mod selection_tests {
 
         let (run, ignored) = split_ignored(suite().tests, false);
         assert_eq!(
-            run.iter().map(|test| &test.name[..]).collect::<Vec<_>>(),
+            run.iter()
+                .map(|test| test.name.as_str())
+                .collect::<Vec<_>>(),
             ["module::runs"]
         );
         assert_eq!(

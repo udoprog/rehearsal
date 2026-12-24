@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 
+use crate::output::say_error;
+
 /// How often a waiting runner asks again for the lock. A run lasts minutes, so
 /// this is far below the resolution anyone cares about and costs nothing.
 const POLL: Duration = Duration::from_millis(200);
@@ -122,7 +124,7 @@ pub(crate) fn acquire(
         return Ok(Some(file));
     }
 
-    eprintln!("waiting for another e2e runner ({})", path.display());
+    say_error!("waiting for another e2e runner ({})", path.display());
 
     let started = Instant::now();
     let mut announced = started;
@@ -131,7 +133,7 @@ pub(crate) fn acquire(
         std::thread::sleep(POLL);
 
         if held(&file, &path)? {
-            eprintln!(
+            say_error!(
                 "got the e2e run lock after {}s",
                 started.elapsed().as_secs()
             );
@@ -161,7 +163,7 @@ pub(crate) fn acquire(
 
         if announced.elapsed() >= ANNOUNCE {
             announced = Instant::now();
-            eprintln!("still waiting for the e2e run lock ({}s)", waited.as_secs());
+            say_error!("still waiting for the e2e run lock ({}s)", waited.as_secs());
         }
     }
 }

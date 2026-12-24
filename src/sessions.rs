@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use musli::{Decode, Encode};
+use rand::seq::IndexedRandom;
 
 /// Bumped only if the shape changes incompatibly. An unrecognized version reads
 /// as nothing, which costs a session and not a run.
@@ -273,8 +274,9 @@ fn now() -> u64 {
 fn name_for(started: u64) -> String {
     let (date, time) = stamp(started);
 
-    let adjective = ADJECTIVES[rand::random_range(0..ADJECTIVES.len())];
-    let noun = NOUNS[rand::random_range(0..NOUNS.len())];
+    let mut rng = rand::rng();
+    let adjective = ADJECTIVES.choose(&mut rng).unwrap_or(&"plain");
+    let noun = NOUNS.choose(&mut rng).unwrap_or(&"run");
     let tail = rand::random::<u16>();
 
     format!("{date}-{time}-{adjective}-{noun}-{tail:04x}")

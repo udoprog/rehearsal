@@ -186,6 +186,18 @@
 //! [Yew]: https://yew.rs
 
 #![warn(missing_docs)]
+#![warn(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::print_stderr,
+    clippy::print_stdout,
+    clippy::string_slice,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
 use std::ffi::{OsStr, OsString};
@@ -204,6 +216,7 @@ mod finding;
 pub mod harness;
 #[cfg(test)]
 mod lib_tests;
+mod output;
 mod run_lock;
 mod sessions;
 mod test_driver;
@@ -258,6 +271,8 @@ pub trait Fixture: Sized + 'static {
     fn init_tracing() {
         _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::INFO)
+            // Reporting that stdout is closed panics where stderr is too.
+            .log_internal_errors(false)
             .try_init();
     }
 

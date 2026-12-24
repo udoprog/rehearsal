@@ -153,10 +153,13 @@ impl Browser {
                 let options = caps
                     .get_mut("goog:chromeOptions")
                     .context("Chrome capabilities have no options")?;
-                options["prefs"] = serde_json::json!({
-                    "download.default_directory": directory,
-                    "download.prompt_for_download": false,
-                });
+                options.as_object_mut().context("Chrome options")?.insert(
+                    "prefs".into(),
+                    serde_json::json!({
+                        "download.default_directory": directory,
+                        "download.prompt_for_download": false,
+                    }),
+                );
             }
         }
         tracing::info!(

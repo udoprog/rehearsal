@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 
 use crate::Frontend;
+use crate::output::say;
 
 static DIST: OnceLock<PathBuf> = OnceLock::new();
 
@@ -277,7 +278,7 @@ async fn resolve(
             );
         }
 
-        println!("serving the frontend from {}", given.display());
+        say!("serving the frontend from {}", given.display());
         return absolute(&given).map(Some);
     }
 
@@ -285,7 +286,7 @@ async fn resolve(
 
     let dist = target_dir()?.join("e2e-dist");
 
-    println!("building the frontend into {}", dist.display());
+    say!("building the frontend into {}", dist.display());
 
     let mut process = Process::spawn(&mut build_command(tool, &root, &dist, env))
         .with_context(|| format!("running `{tool} build`, is {tool} installed?"))?;

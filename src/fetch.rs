@@ -5,7 +5,7 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Client, Response};
 use tokio::runtime::Runtime;
 
@@ -26,6 +26,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a download may go without a byte arriving. How long it takes
 /// altogether is not limited, since that is up to the connection.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How large a driver may be once unpacked, many times what one is.
+const DRIVER_LIMIT: u64 = 1 << 30;
 
 /// What Chrome for Testing calls a platform, if it publishes for it at all.
 fn platform(os: &str, arch: &str) -> Option<&'static str> {
@@ -178,8 +181,7 @@ fn extract(archive: &[u8], name: &str, at: &Path) -> Result<()> {
             continue;
         }
 
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes)?;
+        let bytes = read_within(&mut entry, DRIVER_LIMIT)?;
 
         let dir = at.parent().context("the cache has a parent")?;
         fs::create_dir_all(dir).with_context(|| anyhow!("Creating {}", dir.display()))?;
@@ -207,6 +209,18 @@ fn extract(archive: &[u8], name: &str, at: &Path) -> Result<()> {
     }
 
     bail!("The archive holds no {name}")
+}
+
+/// Read `from` to its end, refusing more than `limit` bytes. The size an archive
+/// declares is not to be trusted.
+fn read_within(from: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    from.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "The driver in the archive is larger than {limit} bytes"
+    );
+    Ok(bytes)
 }
 
 /// Whether this machine has a Chrome at all.
@@ -443,7 +457,7 @@ mod tests {
 
     use super::{
         Downloads, IDLE_TIMEOUT, build_of, cache_path, download, download_url, extract, is_version,
-        older, platform,
+        older, platform, read_within,
     };
     use crate::driver::Engine;
 
@@ -612,6 +626,12 @@ mod tests {
 
         assert!(extract(&zip, "chromedriver", &at).is_err());
         assert!(listing(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_driver_over_the_limit_is_refused() {
+        assert_eq!(read_within(&b"driver"[..], 6).unwrap(), b"driver");
+        assert!(read_within(&b"driver"[..], 5).is_err());
     }
 
     /// Including Linux on ARM, which only recent builds are published for.
