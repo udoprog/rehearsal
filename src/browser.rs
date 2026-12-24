@@ -877,6 +877,12 @@ mod browser_tests {
         Ok(())
     }
 
+    /// A browser of the kind `E2E_BROWSER` names, or a detected one.
+    async fn open() -> Result<Browser> {
+        crate::harness::settle_engine()?;
+        Browser::open().await
+    }
+
     async fn close(browser: Browser, result: Result<()>) -> Result<()> {
         match (result, browser.close().await) {
             (Ok(()), Ok(_)) => Ok(()),
@@ -890,7 +896,7 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_reset_lets_go_of_input_and_closes_other_windows() -> Result<()> {
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             browser.reset(&mut Page(INPUT)).await?;
@@ -914,7 +920,7 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_dialog_raised_by_letting_go_is_dismissed() -> Result<()> {
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             browser.reset(&mut Page(INPUT)).await?;
@@ -939,7 +945,7 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_popup_closing_itself_when_let_go_of_does_not_fail_the_reset() -> Result<()> {
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             browser.reset(&mut Page(INPUT)).await?;
@@ -976,7 +982,7 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_recycled_page_is_let_go_of_and_left_alone_in_the_browser() -> Result<()> {
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             let first = run_one::<Page>(
@@ -1026,7 +1032,7 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_fixture_whose_tab_was_closed_is_not_recycled() -> Result<()> {
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             let first = run_one::<Page>(
@@ -1068,7 +1074,7 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_recycled_page_is_checked_only_for_a_test_that_watches() -> Result<()> {
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             let watched = run_one::<Page>(
@@ -1130,7 +1136,7 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_watch_begun_in_a_second_tab_forgets_what_the_first_threw_before() -> Result<()> {
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             let watched = run_one::<Page>(
@@ -1230,7 +1236,7 @@ mod browser_tests {
             }
         }
 
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             let first = run_one::<Watched>(
@@ -1341,7 +1347,7 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_reset_discards_the_preceding_document() -> Result<()> {
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
 
         let result = async {
             browser.reset(&mut Page("data:text/html,first")).await?;
@@ -1491,7 +1497,7 @@ mod browser_tests {
                 .context("the page's cookie text")
         }
 
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
         let prepares = Rc::new(Cell::new(0));
 
         let result = async {
@@ -1645,7 +1651,7 @@ mod browser_tests {
             }
         }
 
-        let mut browser = Browser::open().await?;
+        let mut browser = open().await?;
         let starts = Rc::new(Cell::new(0));
         let quits = Rc::new(Cell::new(0));
 

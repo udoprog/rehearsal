@@ -93,7 +93,7 @@ pub fn engine() -> Engine {
 }
 
 /// The driver to start a browser of `engine` with: the one this run settled
-/// on, or what is installed where no run has (the crate's own tests).
+/// on, or what is installed where none has.
 pub(crate) fn driver(engine: Engine) -> Result<PathBuf> {
     if let Some(driver) = DRIVER.get() {
         return Ok(driver.clone());
@@ -124,6 +124,33 @@ fn choose(named: Option<Engine>) -> Result<Engine> {
     }
 
     Ok(engine)
+}
+
+/// Settle on a browser as a run without `--browser` does, for the crate's own
+/// tests that open one.
+#[cfg(test)]
+pub(crate) fn settle_engine() -> Result<()> {
+    static SETTLED: OnceLock<Result<(), String>> = OnceLock::new();
+
+    let settle = || {
+        let engine = choose(None)?;
+        let driver = engine.provision()?;
+        _ = ENGINE.set(engine);
+        _ = DRIVER.set(driver);
+        anyhow::Ok(())
+    };
+
+    // Fetching a driver blocks on a runtime of its own, which panics on a
+    // thread that is already running one, as an async test's is.
+    SETTLED
+        .get_or_init(|| {
+            std::thread::spawn(settle)
+                .join()
+                .unwrap()
+                .map_err(|error| format!("{error:#}"))
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
 }
 
 /// What to say of an engine that was asked for and has no driver, nor a browser
@@ -677,7 +704,7 @@ async fn drive<F: Fixture>(
             .or_else(|| std::env::args_os().next().map(std::path::PathBuf::from));
         say!(
             "run the rest with: {}",
-            rerun_hint(package.as_deref(), exe.as_deref())
+            rerun_hint(package.as_deref(), exe.as_deref(), options.browser)
         );
     }
 
@@ -2417,25 +2444,35 @@ fn program() -> String {
 /// `<name>-<hash>` when built by `cargo test` and as a bare `<name>` when built
 /// by `cargo run`. When neither holds, or cargo did not start this run, the
 /// executable itself is the one command sure to run this suite and nothing else.
-fn rerun_hint(package: Option<&str>, exe: Option<&std::path::Path>) -> String {
-    const FLAG: &str = "--last-session";
+///
+/// `browser` is what `--browser` said, repeated so that the rerun does not
+/// detect another. `E2E_BROWSER` and detection answer the same again.
+fn rerun_hint(
+    package: Option<&str>,
+    exe: Option<&std::path::Path>,
+    browser: Option<Engine>,
+) -> String {
+    let flags = match browser {
+        Some(engine) => format!("--browser {engine} --last-session"),
+        None => String::from("--last-session"),
+    };
 
     let Some(exe) = exe else {
-        return format!("{} {FLAG}", program());
+        return format!("{} {flags}", program());
     };
 
     let command = package.and_then(|package| {
         if let Some(example) = example_name(exe) {
             return Some(format!(
-                "cargo run -p {package} --example {example} -- {FLAG}"
+                "cargo run -p {package} --example {example} -- {flags}"
             ));
         }
 
         let test = TestExe::parse(exe)?.name;
-        Some(format!("cargo test -p {package} --test {test} -- {FLAG}"))
+        Some(format!("cargo test -p {package} --test {test} -- {flags}"))
     });
 
-    command.unwrap_or_else(|| format!("{} {FLAG}", exe.display()))
+    command.unwrap_or_else(|| format!("{} {flags}", exe.display()))
 }
 
 /// The example `exe` was built from, if it is one.
@@ -2472,7 +2509,7 @@ mod undrivable_tests {
 mod rerun_hint_tests {
     use std::path::Path;
 
-    use super::rerun_hint;
+    use super::{Engine, rerun_hint};
 
     #[test]
     fn an_integration_test_is_named_with_test() {
@@ -2481,7 +2518,7 @@ mod rerun_hint_tests {
             "/w/target/debug/build/yew-e2e/5d4aace97df90d4a/out/api-5d4aace97df90d4a",
         ] {
             assert_eq!(
-                rerun_hint(Some("yew-e2e"), Some(Path::new(exe))),
+                rerun_hint(Some("yew-e2e"), Some(Path::new(exe)), None),
                 "cargo test -p yew-e2e --test api -- --last-session"
             );
         }
@@ -2500,7 +2537,8 @@ mod rerun_hint_tests {
         assert_eq!(
             rerun_hint(
                 Some("yew-e2e"),
-                Some(&unit.join("out/static_page-5d4aace97df90d4a"))
+                Some(&unit.join("out/static_page-5d4aace97df90d4a")),
+                None
             ),
             "cargo run -p yew-e2e --example static_page -- --last-session"
         );
@@ -2513,7 +2551,7 @@ mod rerun_hint_tests {
             "/w/target/debug/examples/static_page-9cde5bb8f39ff32d",
         ] {
             assert_eq!(
-                rerun_hint(Some("yew-e2e"), Some(Path::new(exe))),
+                rerun_hint(Some("yew-e2e"), Some(Path::new(exe)), None),
                 "cargo run -p yew-e2e --example static_page -- --last-session"
             );
         }
@@ -2523,15 +2561,39 @@ mod rerun_hint_tests {
     fn an_unknown_target_reruns_the_executable() {
         let exe = Path::new("/w/target/debug/app-e2e");
         assert_eq!(
-            rerun_hint(Some("app"), Some(exe)),
+            rerun_hint(Some("app"), Some(exe), None),
             "/w/target/debug/app-e2e --last-session"
         );
 
         let exe = Path::new("/w/target/debug/deps/api-5d4aace97df90d4a");
         assert_eq!(
-            rerun_hint(None, Some(exe)),
+            rerun_hint(None, Some(exe), None),
             "/w/target/debug/deps/api-5d4aace97df90d4a --last-session"
         );
+    }
+
+    /// **A browser named with `--browser` is named again**, or a failure in
+    /// Chrome is rerun in Firefox where both can be driven.
+    #[test]
+    fn a_named_browser_is_named_again() {
+        for (exe, command) in [
+            (
+                "/w/target/debug/deps/api-5d4aace97df90d4a",
+                "cargo test -p yew-e2e --test api --",
+            ),
+            (
+                "/w/target/debug/examples/static_page",
+                "cargo run -p yew-e2e --example static_page --",
+            ),
+            ("/w/target/debug/app-e2e", "/w/target/debug/app-e2e"),
+        ] {
+            for engine in Engine::ALL {
+                assert_eq!(
+                    rerun_hint(Some("yew-e2e"), Some(Path::new(exe)), Some(engine)),
+                    format!("{command} --browser {engine} --last-session")
+                );
+            }
+        }
     }
 }
 
