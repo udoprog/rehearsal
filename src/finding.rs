@@ -26,8 +26,8 @@ pub(crate) const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 tokio::task_local! {
     /// When the innermost wait under way gives up. Every lookup made while
     /// one is under way is bounded by it, so that no one slow find can carry
-    /// a wait past its own deadline.
-    static DEADLINE: Instant;
+    /// a wait past its own deadline. `None` for a wait too long to have one.
+    static DEADLINE: Option<Instant>;
 }
 
 /// **A wait or a lookup that ran out of time**, as opposed to one that
@@ -44,11 +44,16 @@ impl fmt::Display for OutOfTime {
 
 impl std::error::Error for OutOfTime {}
 
+fn outer_deadline() -> Option<Instant> {
+    DEADLINE.try_with(|deadline| *deadline).ok().flatten()
+}
+
 /// `timeout`, cut to what is left of the wait under way, if one is.
 pub(crate) fn bounded(timeout: Duration) -> Duration {
-    DEADLINE
-        .try_with(|deadline| timeout.min(deadline.saturating_duration_since(Instant::now())))
-        .unwrap_or(timeout)
+    match outer_deadline() {
+        Some(deadline) => timeout.min(deadline.saturating_duration_since(Instant::now())),
+        None => timeout,
+    }
 }
 
 /// Whether `error` is, or was caused by, WebDriver saying an element handle is
@@ -97,6 +102,10 @@ fn said(
 /// an attempt that failed by running out of that time ran out of time, and is
 /// not a failure of its own.
 ///
+/// A `timeout` too long to end at any instant there is, such as
+/// [`Duration::MAX`], leaves the poll bounded by the wait it is inside, or by
+/// nothing.
+///
 /// **An attempt that met a stale element has not answered yet**, rather than
 /// failed: the page redrew between the attempt finding an element and reading
 /// it, and the next attempt finds it afresh. Should the poll run out of time,
@@ -106,8 +115,9 @@ pub(crate) async fn poll<T>(
     waited: impl FnOnce() -> String,
     mut attempt: impl AsyncFnMut() -> Result<Option<T>>,
 ) -> Result<T> {
-    let own = Instant::now() + timeout;
-    let deadline = DEADLINE.try_with(|outer| own.min(*outer)).unwrap_or(own);
+    let own = Instant::now().checked_add(timeout);
+    let deadline = own.into_iter().chain(outer_deadline()).min();
+    let passed = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
 
     let mut stale = None;
     // Only `--timings` reads these, so a run without it formats nothing.
@@ -122,16 +132,14 @@ pub(crate) async fn poll<T>(
                 match attempt().await {
                     Ok(Some(found)) => return Ok(Some(found)),
                     Ok(None) => {}
-                    Err(error)
-                        if error.downcast_ref::<OutOfTime>().is_some()
-                            && Instant::now() >= deadline => {}
+                    Err(error) if error.downcast_ref::<OutOfTime>().is_some() && passed() => {}
                     Err(error) if is_stale(&error) => {
                         stale = Some(error);
                     }
                     Err(error) => return Err(error),
                 }
 
-                if Instant::now() >= deadline {
+                if passed() {
                     return Ok(None);
                 }
 
@@ -185,6 +193,7 @@ macro_rules! common {
         ///
         /// Every lookup `condition` makes is bounded by what is left of
         /// `timeout`, so a slow one cannot carry the wait past it.
+        /// [`Duration::MAX`] waits for as long as the test itself may run.
         pub async fn wait_until_within(
             &self,
             timeout: Duration,
@@ -691,6 +700,42 @@ mod tests {
         let result = poll(Duration::from_millis(300), waited, async || {
             poll(
                 Duration::from_secs(5),
+                || String::from("the inner poll"),
+                async || Ok(None::<()>),
+            )
+            .await
+            .map(Some)
+        })
+        .await;
+
+        let Err(error) = result else {
+            bail!("a poll that never answers answered");
+        };
+
+        assert_eq!(error.to_string(), "the poll timed out");
+        assert!(start.elapsed() < Duration::from_millis(400));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_without_end_goes_on_until_it_is_answered() -> Result<()> {
+        let mut attempts = 0;
+
+        poll(Duration::MAX, waited, async || {
+            attempts += 1;
+            assert_eq!(bounded(Duration::from_secs(5)), Duration::from_secs(5));
+            Ok((attempts == 1000).then_some(()))
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_without_end_inside_a_wait_gives_up_with_it() -> Result<()> {
+        let start = Instant::now();
+
+        let result = poll(Duration::from_millis(300), waited, async || {
+            poll(
+                Duration::MAX,
                 || String::from("the inner poll"),
                 async || Ok(None::<()>),
             )

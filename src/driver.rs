@@ -676,14 +676,12 @@ impl Engine {
     fn address_of(self, line: &str) -> Option<SocketAddr> {
         match self {
             Engine::Firefox => {
-                let at = line.find("Listening on ")? + "Listening on ".len();
-                line[at..].trim().parse().ok()
+                let (_, address) = line.split_once("Listening on ")?;
+                address.trim().parse().ok()
             }
             Engine::Chrome => {
-                const SAID: &str = "started successfully on port ";
-
-                let at = line.find(SAID)? + SAID.len();
-                let port: u16 = line[at..].trim().trim_end_matches('.').parse().ok()?;
+                let (_, port) = line.split_once("started successfully on port ")?;
+                let port: u16 = port.trim().trim_end_matches('.').parse().ok()?;
 
                 Some(SocketAddr::from(([127, 0, 0, 1], port)))
             }
