@@ -1,5 +1,7 @@
-//! `in_frame`, `in_frame_at`, `leave_frame` and `TestDriver::PHONE`, and the error watch across
-//! them.
+//! `in_frame`, `in_frame_at`, `leave_frame` and `TestDriver::PHONE`, the error watch across them,
+//! and the calls that navigate from inside the frame.
+
+use std::time::Duration;
 
 use yew_e2e::prelude::*;
 
@@ -14,6 +16,7 @@ pub const PAGE: Page = Page {
 </style>
 <output data-test="layout"></output>
 <output data-test="query"></output>
+<output data-test="loads"></output>
 <button data-test="throw">Throw</button>
 "##,
     script: r##"
@@ -21,6 +24,14 @@ document.querySelector("[data-test=query]").textContent = location.search;
 document.querySelector("[data-test=throw]").addEventListener("click", () => {
     setTimeout(() => { throw new Error("thrown in the frame"); });
 });
+const loads = Number(sessionStorage.getItem("loads") || 0) + 1;
+sessionStorage.setItem("loads", String(loads));
+document.querySelector("[data-test=loads]").textContent = String(loads);
+if (window.self === window.top) {
+    setInterval(() => {
+        localStorage.setItem("beats", String(Number(localStorage.getItem("beats") || 0) + 1));
+    }, 20);
+}
 "##,
 };
 
@@ -42,6 +53,28 @@ async fn framed(driver: &TestDriver) -> Result<bool> {
     )
     .await?
         == true)
+}
+
+/// The driver is in the frame, `width` by `height`, and the page it shows is at
+/// `address`: its path, query and fragment.
+async fn ensure_framed_at(
+    driver: &TestDriver,
+    (width, height): (u32, u32),
+    address: &str,
+) -> Result<()> {
+    ensure!(framed(driver).await?, "the driver is not in the frame");
+    let size = eval(driver, "return [window.innerWidth, window.innerHeight]").await?;
+    ensure!(
+        size == serde_json::json!([width, height]),
+        "the frame is {size}"
+    );
+    let at = eval(
+        driver,
+        "return location.pathname + location.search + location.hash",
+    )
+    .await?;
+    ensure!(at == address, "the frame shows {at}");
+    Ok(())
 }
 
 pub async fn in_frame_shows_the_page_at_the_frames_size(
@@ -210,5 +243,159 @@ pub async fn leave_frame_refuses_outside_a_frame(
 
     let said = format!("{error:#}");
     ensure!(said.contains("not in a frame"), "it said {said:?}");
+    Ok(())
+}
+
+/// A hash-routed page is at an address differing from the one the window was
+/// opened at by its fragment alone.
+pub async fn leave_frame_loads_a_page_that_moved_by_its_fragment(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.in_frame(390, 844).await?;
+    eval(driver, "location.hash = '#/b'").await?;
+    driver.leave_frame().await?;
+
+    ensure!(
+        eval(driver, "return window.self === window.top").await? == true,
+        "the driver is still in a frame"
+    );
+    driver.find_one_by("body[data-page=frame]").await?;
+    ensure!(
+        driver.count("iframe").await? == 0,
+        "the window still hosts the frame"
+    );
+    let hash = eval(driver, "return location.hash").await?;
+    ensure!(hash == "#/b", "the window is at {hash}");
+    Ok(())
+}
+
+pub async fn in_frame_stops_the_page_behind_it(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let beats = "return Number(localStorage.getItem('beats') || 0)";
+    driver
+        .wait_until("the page in the window to beat", async || {
+            Ok(eval(driver, beats).await?.as_u64() > Some(0))
+        })
+        .await?;
+
+    driver.in_frame(390, 844).await?;
+    let before = eval(driver, beats).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = eval(driver, beats).await?;
+    ensure!(
+        before == after,
+        "the page behind the frame went on from {before} to {after}"
+    );
+    Ok(())
+}
+
+pub async fn reload_stays_in_the_frame(driver: &mut TestDriver, pages: &mut Pages) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.in_frame_at("frame?kept=1#/b", 390, 844).await?;
+    driver.wait_texts("[data-test=loads]", ["2"]).await?;
+    driver.press_nth("[data-test=throw]", 0).await?;
+    driver
+        .wait_until("the frame's throw to be heard", async || {
+            Ok(driver.error_seen().await?.is_some())
+        })
+        .await?;
+
+    driver.reload().await?;
+    ensure_framed_at(driver, (390, 844), "/frame?kept=1#/b").await?;
+    driver.wait_texts("[data-test=loads]", ["3"]).await?;
+    ensure!(
+        eval(driver, "return document.body.hasAttribute('data-watching')").await? == true,
+        "the reloaded page is not watched"
+    );
+
+    let threw = driver.error_seen().await?.unwrap_or_default();
+    ensure!(threw.contains("thrown in the frame"), "heard {threw:?}");
+    driver.forget_errors().await
+}
+
+pub async fn reopen_with_reopens_the_page_in_the_frame(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.in_frame_at("/marks", 390, 844).await?;
+    driver.reopen_with("a=1").await?;
+    ensure_framed_at(driver, (390, 844), "/marks?a=1").await?;
+    driver.find_one_by("body[data-page=marks]").await?;
+    ensure!(
+        eval(driver, "return document.body.hasAttribute('data-watching')").await? == true,
+        "the reopened page is not watched"
+    );
+    Ok(())
+}
+
+/// Going to the address a page is already at loads nothing when it has a
+/// fragment, in the frame and in the window alike.
+pub async fn reopen_with_the_same_query_loads_a_page_with_a_fragment(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.in_frame_at("frame?a=1#/b", 390, 844).await?;
+    driver.wait_texts("[data-test=loads]", ["2"]).await?;
+    driver.reopen_with("a=1").await?;
+    ensure_framed_at(driver, (390, 844), "/frame?a=1#/b").await?;
+    driver.wait_texts("[data-test=loads]", ["3"]).await?;
+
+    driver.leave_frame().await?;
+    driver.wait_texts("[data-test=loads]", ["4"]).await?;
+    driver.reopen_with("a=1").await?;
+    driver.wait_texts("[data-test=loads]", ["5"]).await
+}
+
+pub async fn in_second_tab_and_window_show_the_page_in_the_frame(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+    driver.in_frame_at("/marks?a=1", 390, 844).await?;
+
+    let driver = &*driver;
+    let shows = async || {
+        driver.find_one_by("body[data-page=marks]").await?;
+        let at = eval(
+            driver,
+            "return [window.self === window.top, location.pathname + location.search]",
+        )
+        .await?;
+        ensure!(
+            at == serde_json::json!([true, "/marks?a=1"]),
+            "it shows {at}"
+        );
+        Ok(())
+    };
+
+    driver.in_second_tab(&shows).await?;
+    ensure_framed_at(driver, (390, 844), "/marks?a=1").await?;
+
+    driver.in_second_window(&shows).await?;
+    ensure_framed_at(driver, (390, 844), "/marks?a=1").await
+}
+
+pub async fn visit_from_a_frame_returns_the_address_of_its_page(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.in_frame_at("/marks?a=1", 390, 844).await?;
+    let was = driver.visit(&pages.address("frame"), "frame").await?;
+    ensure!(was == pages.address("marks?a=1"), "it was at {was}");
+    ensure!(!framed(driver).await?, "the driver is still in the frame");
     Ok(())
 }

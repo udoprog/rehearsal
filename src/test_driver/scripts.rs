@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::navigation::FRAME_MARK;
 use crate::{TestDriver, TestElement};
 
 impl TestDriver {
@@ -123,9 +122,7 @@ impl TestDriver {
     ///
     /// This leaves any frame the driver is in, as the navigation would, and
     /// reads the whole window: the watched page may be in a frame, or hold
-    /// the frame the driver was in. The document [`Self::in_frame`] emptied to
-    /// host its frame is passed over, since what the page it held throws
-    /// after that is this crate's doing.
+    /// the frame the driver was in.
     pub(super) async fn keep_errors(&self) -> Result<()> {
         if !self.watching.load(Ordering::Relaxed) {
             return Ok(());
@@ -136,13 +133,12 @@ impl TestDriver {
         let threw = self
             .inner
             .execute(
-                "const [mark] = arguments; \
-                 const threw = []; \
+                "const threw = []; \
                  const take = view => { \
                      let page; \
                      try { page = view.document; } catch (e) { return; } \
                      const body = page.body; \
-                     if (body && !body.querySelector(`:scope > iframe[${mark}]`)) { \
+                     if (body) { \
                          const said = body.getAttribute('data-threw'); \
                          if (said !== null) { threw.push(said); } \
                          body.removeAttribute('data-threw'); \
@@ -153,7 +149,7 @@ impl TestDriver {
                  }; \
                  take(window); \
                  return threw;",
-                vec![serde_json::json!(FRAME_MARK)],
+                Vec::new(),
             )
             .await
             .context("reading what the page threw before navigating")?;

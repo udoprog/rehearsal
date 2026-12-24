@@ -440,6 +440,13 @@ mod suite {
             in_frame_at_refuses_another_origin,
             leave_frame_opens_the_page_in_the_window,
             leave_frame_refuses_outside_a_frame,
+            leave_frame_loads_a_page_that_moved_by_its_fragment,
+            in_frame_stops_the_page_behind_it,
+            reload_stays_in_the_frame,
+            reopen_with_reopens_the_page_in_the_frame,
+            reopen_with_the_same_query_loads_a_page_with_a_fragment,
+            in_second_tab_and_window_show_the_page_in_the_frame,
+            visit_from_a_frame_returns_the_address_of_its_page,
         },
         marks::{
             page_kept_tells_client_side_navigation_from_reload,

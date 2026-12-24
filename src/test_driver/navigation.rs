@@ -3,6 +3,7 @@
 //! frame sized as a phone is.
 
 use anyhow::{Context, Result, bail, ensure};
+use reqwest::Url;
 use thirtyfour::By;
 
 use crate::driver::with_cleanup;
@@ -107,9 +108,11 @@ impl TestDriver {
     }
 
     /// Go to `url` and [wait for `page`](Self::wait_page), returning the
-    /// address the browser was at before.
+    /// address of the page the test was on before. This leaves the frame
+    /// [`Self::in_frame`] entered.
     pub async fn visit(&self, url: &str, page: &str) -> Result<String> {
-        let was = self.inner.current_url().await?;
+        let framed = self.hosts_frame().await?;
+        let was = self.page_address(framed).await?;
 
         tracing::trace!(url, %was, page, "Visiting");
 
@@ -157,23 +160,46 @@ impl TestDriver {
     }
 
     /// Reload the page, which is the only way to ask what the *server* holds.
-    /// A test watching for errors goes on watching the reloaded page.
+    /// A test watching for errors goes on watching the reloaded page. After
+    /// [`Self::in_frame`] it is the page in the frame that is reloaded, and
+    /// the driver stays in the frame.
     pub async fn reload(&self) -> Result<()> {
         tracing::trace!("Reloading the page");
         self.keep_errors().await?;
-        self.inner.refresh().await?;
+
+        if self.hosts_frame().await? {
+            self.load_in_frame(None).await?;
+        } else {
+            self.inner.refresh().await?;
+        }
+
         self.rewatch().await
     }
 
     /// Open the page again with `query` in the address. A test watching for
-    /// errors goes on watching the reopened page.
+    /// errors goes on watching the reopened page. After [`Self::in_frame`] it
+    /// is the page in the frame that is reopened, and the driver stays in the
+    /// frame.
     pub async fn reopen_with(&self, query: &str) -> Result<()> {
         tracing::trace!(query, "Reopening the page");
 
-        let mut url = self.inner.current_url().await?;
-        url.set_query(Some(query));
         self.keep_errors().await?;
-        self.inner.goto(url.as_str()).await?;
+
+        let framed = self.hosts_frame().await?;
+        let was = self.page_address(framed).await?;
+        let mut url = was.clone();
+        url.set_query(Some(query));
+
+        // Going to the address the page is already at loads nothing if it has a
+        // fragment, so there the page is reloaded instead.
+        let url = (url != was).then_some(url);
+
+        match (framed, url) {
+            (true, url) => self.load_in_frame(url.as_ref().map(Url::as_str)).await?,
+            (false, Some(url)) => self.inner.goto(url.as_str()).await?,
+            (false, None) => self.inner.refresh().await?,
+        }
+
         self.rewatch().await
     }
 
@@ -183,7 +209,8 @@ impl TestDriver {
     /// waits for the page to come up. A test watching for errors goes on
     /// watching in the second tab, and what the page there threw fails it as
     /// it would the test; a test that never asked for the watch is left
-    /// unwatched there too.
+    /// unwatched there too. After [`Self::in_frame`] the tab shows the page in
+    /// the frame, and the driver comes back to the frame.
     pub async fn in_second_tab(&self, run: impl AsyncFnOnce() -> Result<()>) -> Result<()> {
         self.in_second_context(true, run).await
     }
@@ -231,10 +258,12 @@ impl TestDriver {
     /// Firefox will not size a window below 500px wide, so a page cannot be
     /// shown as a phone shows it by sizing the window. A same-origin frame
     /// can be any size, and the page's media queries evaluate against the
-    /// frame's. The window's document is emptied and made the frame's host,
-    /// the window grown (never shrunk) until the frame fits in it whole, and
-    /// the driver enters the frame once its document has loaded. A test
-    /// watching for errors goes on watching the page in the frame.
+    /// frame's. The window leaves the page for a blank one on the same origin
+    /// (a `blob:` address), which hosts the frame, so nothing of the page it
+    /// showed goes on running. The window is grown (never shrunk) until the
+    /// frame fits in it whole, and the driver enters the frame once its
+    /// document has loaded. A test watching for errors goes on watching the
+    /// page in the frame.
     ///
     /// Already inside such a frame, the page the frame shows is the one
     /// opened again. [`Self::screenshot_png`] and [`Self::snapshot`] take the
@@ -261,9 +290,12 @@ impl TestDriver {
         let resolved = self
             .inner
             .execute(
-                "const url = new URL(arguments[0], location.href); \
-                 return url.origin === location.origin ? url.href : null;",
-                vec![serde_json::json!(path)],
+                "const [path, mark] = arguments; \
+                 const frame = document.querySelector(`iframe[${mark}]`); \
+                 const at = (frame ? frame.contentWindow : window).location; \
+                 const url = new URL(path, at.href); \
+                 return url.origin === at.origin ? url.href : null;",
+                vec![serde_json::json!(path), serde_json::json!(FRAME_MARK)],
             )
             .await?;
 
@@ -275,11 +307,23 @@ impl TestDriver {
         self.fit_window(width, height).await?;
         self.keep_errors().await?;
 
+        let host = self
+            .inner
+            .execute(
+                "return URL.createObjectURL(new Blob( \
+                     ['<!doctype html><title></title><body>'], { type: 'text/html' }));",
+                Vec::new(),
+            )
+            .await?;
+        let host = host
+            .json()
+            .as_str()
+            .context("the address of a blank page to host the frame")?;
+        self.inner.goto(host).await?;
+
         self.inner
             .execute(
                 "const [url, width, height, mark] = arguments; \
-                 document.open(); \
-                 document.close(); \
                  const root = document.documentElement; \
                  root.style.overflow = 'hidden'; \
                  document.body.style.margin = '0'; \
@@ -300,37 +344,7 @@ impl TestDriver {
             )
             .await?;
 
-        let frame = self
-            .find_one_by(By::Css(format!("iframe[{FRAME_MARK}]")))
-            .await?;
-        frame.inner.enter_frame().await?;
-
-        let loaded = self
-            .wait_until_within(
-                self.load_timeout(),
-                format_args!("the frame to load {url}"),
-                async || {
-                    // A script cut off by the frame's navigation answers
-                    // nothing, and the frame starts out on `about:blank`.
-                    let loaded = self
-                        .inner
-                        .execute(
-                            "return location.href !== 'about:blank' \
-                                 && document.readyState === 'complete';",
-                            Vec::new(),
-                        )
-                        .await?;
-                    Ok(loaded.json().as_bool() == Some(true))
-                },
-            )
-            .await;
-
-        if let Err(error) = loaded {
-            bail!(
-                "{error}{}",
-                self.what_the_page_says().await.unwrap_or_default()
-            );
-        }
+        self.enter_loaded_frame(serde_json::Value::Null).await?;
 
         let size = self
             .inner
@@ -377,8 +391,116 @@ impl TestDriver {
 
         self.inner.enter_default_frame().await?;
         self.keep_errors().await?;
+        // The host has an address of its own, so this loads the page whatever
+        // fragment `url` has.
         self.inner.goto(&url).await?;
         self.rewatch().await
+    }
+
+    /// Go to the window's own document, and say whether it hosts the frame
+    /// [`Self::in_frame`] made.
+    async fn hosts_frame(&self) -> Result<bool> {
+        self.inner.enter_default_frame().await?;
+
+        let hosts = self
+            .inner
+            .execute(
+                "return !!document.querySelector(`iframe[${arguments[0]}]`);",
+                vec![serde_json::json!(FRAME_MARK)],
+            )
+            .await?;
+        Ok(hosts.json().as_bool() == Some(true))
+    }
+
+    /// The address of the page the test is on, from the window's own document:
+    /// of the page in the frame if the window hosts one, as
+    /// [`Self::hosts_frame`] says, and of the window otherwise.
+    async fn page_address(&self, framed: bool) -> Result<Url> {
+        let window = self.inner.current_url().await?;
+
+        if !framed {
+            return Ok(window);
+        }
+
+        let href = self
+            .inner
+            .execute(
+                "return document.querySelector(`iframe[${arguments[0]}]`) \
+                     .contentWindow.location.href;",
+                vec![serde_json::json!(FRAME_MARK)],
+            )
+            .await
+            .context("reading the address of the page in the frame")?;
+        let href = href
+            .json()
+            .as_str()
+            .context("the address of the page in the frame")?;
+        Ok(Url::parse(href)?)
+    }
+
+    /// Load `url` in the frame the window's document hosts, or the page the
+    /// frame shows again without one, and enter the frame.
+    async fn load_in_frame(&self, url: Option<&str>) -> Result<()> {
+        let replaced = self
+            .inner
+            .execute(
+                "const [mark, url] = arguments; \
+                 const view = document.querySelector(`iframe[${mark}]`).contentWindow; \
+                 const replaced = String(view.performance.timeOrigin); \
+                 if (url === null) { view.location.reload(); } \
+                 else { view.location.assign(url); } \
+                 return replaced;",
+                vec![serde_json::json!(FRAME_MARK), serde_json::json!(url)],
+            )
+            .await
+            .context("navigating the page in the frame")?;
+
+        self.enter_loaded_frame(replaced.json().clone()).await
+    }
+
+    /// Wait, from the window's document, for the frame it hosts to have loaded
+    /// a document other than the one whose `performance.timeOrigin` was
+    /// `replaced`, then enter the frame.
+    ///
+    /// The host is asked rather than the frame, whose own scripts are cut off
+    /// as it navigates.
+    async fn enter_loaded_frame(&self, replaced: serde_json::Value) -> Result<()> {
+        let loaded = self
+            .wait_until_within(self.load_timeout(), "the frame to load", async || {
+                let loaded = self
+                    .inner
+                    .execute(
+                        "const [mark, replaced] = arguments; \
+                         const view = document.querySelector(`iframe[${mark}]`).contentWindow; \
+                         return view.location.href !== 'about:blank' \
+                             && view.document.readyState === 'complete' \
+                             && String(view.performance.timeOrigin) !== replaced;",
+                        vec![serde_json::json!(FRAME_MARK), replaced.clone()],
+                    )
+                    .await?;
+                Ok(loaded.json().as_bool() == Some(true))
+            })
+            .await;
+
+        let entered = self.enter_marked_frame().await;
+
+        if let Err(error) = loaded {
+            bail!(
+                "loading the page in the frame: {error}{}",
+                self.what_the_page_says().await.unwrap_or_default()
+            );
+        }
+
+        entered
+    }
+
+    /// Enter the frame the window's document hosts, from that document.
+    async fn enter_marked_frame(&self) -> Result<()> {
+        let frame = self
+            .find_one_by(By::Css(format!("iframe[{FRAME_MARK}]")))
+            .await?;
+        frame.inner.enter_frame().await?;
+        Ok(())
     }
 
     /// Whether the driver is in the frame [`Self::in_frame`] made, and not
@@ -447,7 +569,8 @@ impl TestDriver {
         run: impl AsyncFnOnce() -> Result<()>,
     ) -> Result<()> {
         let original = self.inner.window().await?;
-        let url = self.inner.current_url().await?;
+        let framed = self.hosts_frame().await?;
+        let url = self.page_address(framed).await?;
         let rect = self.inner.get_window_rect().await?;
         let opened = if tab {
             self.inner.new_tab().await?
@@ -475,6 +598,10 @@ impl TestDriver {
             self.inner.switch_to_window(opened).await?;
             self.inner.close_window().await?;
             self.inner.switch_to_window(original).await?;
+
+            if framed {
+                self.enter_marked_frame().await?;
+            }
 
             // A tab shares its window with the first, so sizing one sized both.
             if tab {
