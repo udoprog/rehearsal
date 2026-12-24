@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::navigation::FRAME_MARK;
 use crate::{TestDriver, TestElement};
 
 impl TestDriver {
@@ -94,6 +95,8 @@ impl TestDriver {
     ///
     /// What it records for a thrown error is its message followed by its
     /// stack, since some browsers (Firefox) keep only the frames in the stack.
+    /// The first error a page throws comes first, and those after it follow
+    /// for as long as they fit in 6000 characters.
     ///
     /// The watch is the test's from here on: [`Self::reload`],
     /// [`Self::reopen_with`], [`Self::in_second_tab`] and
@@ -115,36 +118,127 @@ impl TestDriver {
             .context("watching the page again after navigating")
     }
 
+    /// Take what the page threw into the driver's keeping, if the test is
+    /// watching, for a navigation about to replace the document that holds it.
+    ///
+    /// This leaves any frame the driver is in, as the navigation would, and
+    /// reads the whole window: the watched page may be in a frame, or hold
+    /// the frame the driver was in. The document [`Self::in_frame`] emptied to
+    /// host its frame is passed over, since what the page it held throws
+    /// after that is this crate's doing.
+    pub(super) async fn keep_errors(&self) -> Result<()> {
+        if !self.watching.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        self.inner.enter_default_frame().await?;
+
+        let threw = self
+            .inner
+            .execute(
+                "const [mark] = arguments; \
+                 const threw = []; \
+                 const take = view => { \
+                     let page; \
+                     try { page = view.document; } catch (e) { return; } \
+                     const body = page.body; \
+                     if (body && !body.querySelector(`:scope > iframe[${mark}]`)) { \
+                         const said = body.getAttribute('data-threw'); \
+                         if (said !== null) { threw.push(said); } \
+                         body.removeAttribute('data-threw'); \
+                     } \
+                     for (const frame of page.querySelectorAll('iframe, frame')) { \
+                         if (frame.contentWindow) { take(frame.contentWindow); } \
+                     } \
+                 }; \
+                 take(window); \
+                 return threw;",
+                vec![serde_json::json!(FRAME_MARK)],
+            )
+            .await
+            .context("reading what the page threw before navigating")?;
+        let threw: Vec<String> = serde_json::from_value(threw.json().clone())?;
+
+        self.threw_before().extend(threw);
+        Ok(())
+    }
+
     async fn install_watch(&self) -> Result<()> {
         tracing::trace!("Listening for uncaught errors in the page");
 
         let function = "() => { \
              if (document.body.hasAttribute('data-watching')) { return; } \
-             const say = what => document.body.setAttribute( \
-                 'data-threw', String(what).slice(0, 6000)); \
-             const told = (thrown, otherwise) => { \
-                 if (!(thrown instanceof Error)) { return otherwise; } \
-                 const head = String(thrown); \
-                 const stack = thrown.stack || ''; \
+             const limit = 6000; \
+             const say = tell => { \
+                 let what = ''; \
+                 try { what = tell(); } catch (e) {} \
+                 const body = document.body; \
+                 if (!body) { return; } \
+                 const before = body.getAttribute('data-threw'); \
+                 if (before !== null && before.length >= limit) { return; } \
+                 const said = (before === null ? '' : before + '\\n') \
+                     + (what || '(no message)'); \
+                 body.setAttribute('data-threw', said.slice(0, limit)); \
+             }; \
+             const text = value => { \
+                 let said = '(a value with no text)'; \
+                 try { \
+                     said = String(value); \
+                     if (said !== '[object Object]') { return said; } \
+                 } catch (e) {} \
+                 try { return JSON.stringify(value) || said; } catch (e) { return said; } \
+             }; \
+             const told = thrown => { \
+                 const head = text(thrown); \
+                 if (!(thrown instanceof Error)) { return head; } \
+                 const stack = String(thrown.stack || ''); \
                  return stack.startsWith(head) ? stack : head + '\\n' + stack; \
              }; \
-             window.addEventListener('error', e => say(told(e.error, e.message))); \
-             window.addEventListener('unhandledrejection', \
-                 e => say(told(e.reason, e.reason))); \
+             window.addEventListener('error', e => say(() => \
+                 e.error && typeof e.error === 'object' ? told(e.error) : text(e.message))); \
+             window.addEventListener('unhandledrejection', e => say(() => told(e.reason))); \
              const was = console.error; \
-             console.error = (...a) => { say(a.join(' ')); was(...a); }; \
+             console.error = function (...args) { \
+                 say(() => args.map(text).join(' ')); \
+                 return was.apply(this, args); \
+             }; \
              document.body.setAttribute('data-watching', ''); \
          }";
 
         self.inject(function, Vec::new()).await
     }
 
-    /// What the page threw since [`Self::watch_for_errors`], if anything did.
+    /// Everything thrown since [`Self::watch_for_errors`], if anything was:
+    /// one error to a line, oldest first, each followed by its stack.
+    ///
+    /// What a page threw is kept when [`Self::visit`], [`Self::reload`],
+    /// [`Self::reopen_with`], [`Self::in_frame`], [`Self::in_frame_at`] or
+    /// [`Self::leave_frame`] leaves it. It is lost, along with the watch, when
+    /// the page navigates by itself or is navigated through
+    /// [`Self::webdriver`].
+    ///
+    /// In [`Self::in_second_tab`] and the like, this is what was thrown there.
     pub async fn error_seen(&self) -> Result<Option<String>> {
         let body = self.find_one_by("body").await?;
-        let seen = body.attr("data-threw").await?;
+        let threw = body.inner.attr("data-threw").await?;
 
-        Ok((!seen.is_empty()).then_some(seen))
+        let mut seen = self.threw_before().clone();
+        seen.extend(threw);
+        Ok((!seen.is_empty()).then(|| seen.join("\n")))
+    }
+
+    /// Forget what [`Self::error_seen`] says, for a test that meant the page
+    /// to throw: it is not failed for it, and what is thrown next is still
+    /// heard.
+    pub async fn forget_errors(&self) -> Result<()> {
+        self.inner
+            .execute(
+                "if (document.body) { document.body.removeAttribute('data-threw'); }",
+                Vec::new(),
+            )
+            .await?;
+        self.threw_before().clear();
+        Ok(())
     }
 
     /// **Fail if the page threw** since [`Self::watch_for_errors`], saying

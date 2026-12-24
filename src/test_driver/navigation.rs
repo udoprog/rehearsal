@@ -113,6 +113,7 @@ impl TestDriver {
 
         tracing::trace!(url, %was, page, "Visiting");
 
+        self.keep_errors().await?;
         self.inner.goto(url).await?;
         self.wait_page(page).await?;
         Ok(was.to_string())
@@ -159,6 +160,7 @@ impl TestDriver {
     /// A test watching for errors goes on watching the reloaded page.
     pub async fn reload(&self) -> Result<()> {
         tracing::trace!("Reloading the page");
+        self.keep_errors().await?;
         self.inner.refresh().await?;
         self.rewatch().await
     }
@@ -170,6 +172,7 @@ impl TestDriver {
 
         let mut url = self.inner.current_url().await?;
         url.set_query(Some(query));
+        self.keep_errors().await?;
         self.inner.goto(url.as_str()).await?;
         self.rewatch().await
     }
@@ -270,6 +273,7 @@ impl TestDriver {
 
         self.inner.enter_default_frame().await?;
         self.fit_window(width, height).await?;
+        self.keep_errors().await?;
 
         self.inner
             .execute(
@@ -372,6 +376,7 @@ impl TestDriver {
             .to_owned();
 
         self.inner.enter_default_frame().await?;
+        self.keep_errors().await?;
         self.inner.goto(&url).await?;
         self.rewatch().await
     }
@@ -450,18 +455,21 @@ impl TestDriver {
             self.inner.new_window().await?
         };
 
+        // What was thrown before is the test's to answer for, not the second
+        // context's.
+        let before = std::mem::take(&mut *self.threw_before());
+
         let result = async {
             self.inner.switch_to_window(opened.clone()).await?;
             self.set_window_size(WINDOW.0, WINDOW.1).await?;
             self.inner.goto(url.as_str()).await?;
             self.rewatch().await?;
             run().await?;
-            match self.error_seen().await? {
-                Some(threw) => bail!("the page threw: {threw}"),
-                None => Ok(()),
-            }
+            self.ensure_no_errors().await
         }
         .await;
+
+        *self.threw_before() = before;
 
         let cleanup = async {
             self.inner.switch_to_window(opened).await?;

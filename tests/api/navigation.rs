@@ -251,6 +251,53 @@ pub async fn in_second_tab_fails_on_what_the_page_threw(
     Ok(())
 }
 
+/// What the second tab threw before a reload there fails `in_second_tab` and
+/// is done with, while what the first tab threw is still the test's.
+pub async fn in_second_tab_answers_for_its_own_errors_alone(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let driver = &*driver;
+    let throw = async || {
+        driver.press_nth("[data-test=throw]", 0).await?;
+        driver
+            .wait_until("the throw to be heard", async || {
+                Ok(driver.error_seen().await?.is_some())
+            })
+            .await
+    };
+
+    let result = driver
+        .in_second_tab(async || {
+            throw().await?;
+            driver.reload().await
+        })
+        .await;
+
+    ensure!(
+        result.is_err_and(|error| format!("{error:#}").contains("the page threw")),
+        "what the second tab threw before its reload was not heard"
+    );
+    driver
+        .ensure_no_errors()
+        .await
+        .context("the first tab answers for the second")?;
+
+    throw().await?;
+    driver.reload().await?;
+    driver
+        .in_second_tab(async || Ok(()))
+        .await
+        .context("the second tab answers for the first")?;
+    ensure!(
+        driver.error_seen().await?.is_some(),
+        "what the first tab threw was lost"
+    );
+    driver.forget_errors().await
+}
+
 /// A test that never asked to watch the page is not made to by a second tab,
 /// so what the page there says on its console does not fail it.
 pub async fn in_second_tab_leaves_an_unwatched_test_unwatched(

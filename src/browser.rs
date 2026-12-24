@@ -184,6 +184,7 @@ impl Browser {
                 load_timeout: LOAD_TIMEOUT,
                 waiting: Waiting::default(),
                 watching: AtomicBool::new(false),
+                threw_before: Mutex::default(),
                 holding: Holding::default(),
                 downloads,
             },
@@ -194,6 +195,7 @@ impl Browser {
     fn clear_state(&self) {
         self.driver.waiting.clear();
         self.driver.watching.store(false, Ordering::Relaxed);
+        self.driver.threw_before().clear();
         // A drag the last test left held is not this test's to let go of where
         // the pointer is: its release_all_input must not send a pointerup into
         // a page that never saw the press.
@@ -781,6 +783,7 @@ mod browser_tests {
         let result = async {
             browser.reset(&mut Page("data:text/html,first")).await?;
             let first = browser.driver.inner.window().await?;
+            browser.driver.threw_before().push("an error".to_owned());
 
             browser.reset(&mut Page("data:text/html,second")).await?;
             let second = browser.driver.inner.window().await?;
@@ -795,6 +798,10 @@ mod browser_tests {
                 .context("browser history length")?;
 
             ensure!(first != second, "the second reset kept the first tab");
+            ensure!(
+                browser.driver.threw_before().is_empty(),
+                "reset kept what the last test's page threw"
+            );
             ensure!(windows == [second], "reset left tabs behind: {windows:?}");
             ensure!(history <= 2, "the fresh tab has {history} history entries");
             Ok(())

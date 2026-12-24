@@ -1,5 +1,5 @@
 //! What is injected into the page: `watch_for_errors`, `error_seen`,
-//! `ensure_no_errors`,
+//! `ensure_no_errors`, `forget_errors`,
 //! `capture_clipboard`, `wait_copied`, `delay_websocket_sends`,
 //! `stop_delaying_websocket_sends`, `watch_mutations` and `mutations`, and what they say on a page
 //! that blocks them.
@@ -14,6 +14,11 @@ pub const PAGE: Page = Page {
 <button data-test="throw">Throw</button>
 <button data-test="reject">Reject</button>
 <button data-test="complain">Complain</button>
+<button data-test="reject-empty">Reject with nothing said</button>
+<button data-test="complain-empty">Complain with nothing said</button>
+<button data-test="complain-symbol">Complain of a symbol</button>
+<button data-test="reject-object">Reject with an object</button>
+<button data-test="panic">Panic</button>
 <button data-test="copy">Copy</button>
 <button data-test="lose-clipboard">Lose the clipboard</button>
 <button data-test="send">Send</button>
@@ -29,6 +34,23 @@ const on = (test, run) => document.querySelector(`[data-test=${test}]`).addEvent
 on("throw", () => setTimeout(() => { throw new Error("boom"); }));
 on("reject", () => { Promise.reject("nope"); });
 on("complain", () => console.error("complained", 1));
+on("reject-empty", () => { Promise.reject(""); });
+on("complain-empty", () => console.error(""));
+const complain = console.error;
+console.error = (...args) => { record(`console took ${args.length}`); complain(...args); };
+on("complain-symbol", () => {
+    try {
+        console.error("a", Symbol("x"));
+        record("complained");
+    } catch (e) {
+        record(`console threw ${e}`);
+    }
+});
+on("reject-object", () => { Promise.reject({ code: 7 }); });
+on("panic", () => {
+    console.error("panicked at src/app.rs: the real reason");
+    setTimeout(() => { throw new Error("unreachable executed"); });
+});
 on("copy", () => { navigator.clipboard.writeText("copied text"); });
 on("lose-clipboard", () => {
     Object.defineProperty(navigator, "clipboard", { value: undefined });
@@ -161,6 +183,135 @@ pub async fn watch_for_errors_hears_a_rejection(
     driver.press_nth("[data-test=reject]", 0).await?;
     threw(driver, "nope").await?;
     forget_the_throw(driver).await
+}
+
+/// A Rust panic says why on the console, then traps: the reason must outlive
+/// the trap.
+pub async fn watch_for_errors_keeps_the_first_error_first(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.press_nth("[data-test=panic]", 0).await?;
+    threw(driver, "unreachable executed").await?;
+
+    let seen = driver.error_seen().await?.unwrap_or_default();
+    ensure!(
+        seen.starts_with("panicked at src/app.rs: the real reason\n"),
+        "heard {seen:?}"
+    );
+    forget_the_throw(driver).await
+}
+
+pub async fn watch_for_errors_hears_an_empty_message(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    for button in ["reject-empty", "complain-empty"] {
+        driver
+            .press_nth(&format!("[data-test={button}]"), 0)
+            .await?;
+        threw(driver, "(no message)")
+            .await
+            .with_context(|| button.to_owned())?;
+        forget_the_throw(driver).await?;
+    }
+
+    Ok(())
+}
+
+pub async fn watch_for_errors_takes_values_that_are_not_text(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    // Neither the page nor the console it had before notices the watch.
+    driver.press_nth("[data-test=complain-symbol]", 0).await?;
+    logged_exactly(driver, ["console took 2", "complained"]).await?;
+    threw(driver, "a Symbol(x)").await?;
+    forget_the_throw(driver).await?;
+
+    driver.press_nth("[data-test=reject-object]", 0).await?;
+    threw(driver, r#"{"code":7}"#).await?;
+    forget_the_throw(driver).await
+}
+
+/// What the page threw is still there after `how` navigated away from it, and
+/// still fails the test, until the test forgets it.
+async fn kept_after(driver: &TestDriver, how: &str) -> Result<()> {
+    let seen = driver.error_seen().await?.unwrap_or_default();
+    ensure!(
+        seen.matches("Error: boom").count() == 1,
+        "after {how}, heard {seen:?}"
+    );
+    ensure!(
+        driver.ensure_no_errors().await.is_err(),
+        "after {how}, a page that threw passed"
+    );
+
+    driver.forget_errors().await?;
+    driver
+        .ensure_no_errors()
+        .await
+        .with_context(|| format!("forgetting after {how}"))
+}
+
+pub async fn error_seen_keeps_what_was_thrown_before_a_navigation(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let throw = async || {
+        driver.press_nth("[data-test=throw]", 0).await?;
+        threw(driver, "Error: boom").await
+    };
+
+    throw().await?;
+    driver.reload().await?;
+    kept_after(driver, "reload").await?;
+
+    throw().await?;
+    driver.reopen_with("again=1").await?;
+    kept_after(driver, "reopen_with").await?;
+
+    throw().await?;
+    driver.visit(&pages.address(PAGE.name), PAGE.name).await?;
+    kept_after(driver, "visit").await?;
+
+    throw().await?;
+    driver.in_frame(390, 600).await?;
+    kept_after(driver, "in_frame").await?;
+
+    throw().await?;
+    driver.in_frame(400, 600).await?;
+    kept_after(driver, "in_frame again").await?;
+
+    throw().await?;
+    driver.leave_frame().await?;
+    kept_after(driver, "leave_frame").await?;
+
+    // What is thrown on either side of a navigation is told in order.
+    throw().await?;
+    driver.reload().await?;
+    driver.press_nth("[data-test=complain]", 0).await?;
+    threw(driver, "complained 1").await?;
+    let seen = driver.error_seen().await?.unwrap_or_default();
+    ensure!(
+        seen.starts_with("Error: boom") && seen.ends_with("complained 1"),
+        "heard {seen:?}"
+    );
+    driver.forget_errors().await?;
+
+    // What was forgotten before a navigation does not come back after it.
+    throw().await?;
+    forget_the_throw(driver).await?;
+    driver.reload().await?;
+    driver.ensure_no_errors().await
 }
 
 pub async fn watch_for_errors_keeps_out_of_the_page_globals(

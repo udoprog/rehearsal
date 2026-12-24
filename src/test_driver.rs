@@ -2,6 +2,7 @@
 //! group.
 
 use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Result, bail, ensure};
 use thirtyfour::prelude::*;
@@ -45,6 +46,9 @@ pub struct TestDriver {
     /// Whether this test asked for [`TestDriver::watch_for_errors`], so the
     /// helpers that navigate know to watch the page they arrive at too.
     pub(crate) watching: AtomicBool,
+    /// What pages this test has since navigated away from threw while it
+    /// watched them, oldest first.
+    pub(crate) threw_before: Mutex<Vec<String>>,
     pub(crate) holding: Holding,
 }
 
@@ -58,6 +62,12 @@ impl TestDriver {
     /// off a report of giving up on it.
     pub(crate) fn waiting(&self) -> Waiting {
         self.waiting.clone()
+    }
+
+    pub(crate) fn threw_before(&self) -> MutexGuard<'_, Vec<String>> {
+        self.threw_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The WebDriver session underneath, for what this wrapper has no method
