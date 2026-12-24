@@ -112,7 +112,7 @@ impl TestDriver {
 
     /// Forget what a page kept from an earlier test threw before this test
     /// began to watch it: the listeners that test installed are still there.
-    async fn forget_stale_errors(&self) -> Result<()> {
+    pub(super) async fn forget_stale_errors(&self) -> Result<()> {
         self.inner
             .execute(
                 "const forget = view => { \

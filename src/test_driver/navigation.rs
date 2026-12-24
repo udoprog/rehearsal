@@ -2,6 +2,8 @@
 //! to show, and going to a page again, in a second tab or window, or in a
 //! frame sized as a phone is.
 
+use std::sync::atomic::Ordering;
+
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
 use thirtyfour::By;
@@ -572,6 +574,13 @@ impl TestDriver {
         let framed = self.hosts_frame().await?;
         let url = self.page_address(framed).await?;
         let rect = self.inner.get_window_rect().await?;
+
+        // `run` may begin the test's watch, which then holds for this page too
+        // but can only forget what the page it is begun in threw.
+        if !self.watching.load(Ordering::Relaxed) {
+            self.forget_stale_errors().await?;
+        }
+
         let opened = if tab {
             self.inner.new_tab().await?
         } else {

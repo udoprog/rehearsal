@@ -221,7 +221,8 @@ impl Browser {
         if let Some(current) = unless_closed(driver.window().await)?
             && current != kept
         {
-            self.let_go().await?;
+            // A popup may close itself on hearing it.
+            unless_closed(self.let_go().await)?;
         }
 
         for window in windows {
@@ -241,7 +242,7 @@ impl Browser {
 
     /// Let go of every key and button held in the current window, from outside
     /// any frame of it, since the one the test was in may be gone.
-    async fn let_go(&self) -> Result<()> {
+    async fn let_go(&self) -> WebDriverResult<()> {
         let driver = &self.driver.inner;
         driver.enter_default_frame().await?;
 
@@ -256,12 +257,12 @@ impl Browser {
 
     /// Dismiss the dialog a page may have raised on hearing the input let go,
     /// which would fail the next command.
-    async fn dismiss_dialog(&self) -> Result<()> {
+    async fn dismiss_dialog(&self) -> WebDriverResult<()> {
         match self.driver.inner.dismiss_alert().await {
             Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchAlert(..)) => {
                 Ok(())
             }
-            dismissed => Ok(dismissed?),
+            dismissed => dismissed,
         }
     }
 
@@ -930,6 +931,43 @@ mod browser_tests {
         close(browser, result).await
     }
 
+    /// A popup that closes itself when the input held in it is let go of is
+    /// closed as wanted, along with the windows after it.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_popup_closing_itself_when_let_go_of_does_not_fail_the_reset() -> Result<()> {
+        let mut browser = Browser::open().await?;
+
+        let result = async {
+            browser.reset(&mut Page(INPUT)).await?;
+            leave_input_and_window(&browser.driver).await?;
+
+            let driver = &browser.driver.inner;
+            let first = driver.window().await?;
+            let popup = driver
+                .windows()
+                .await?
+                .into_iter()
+                .find(|window| *window != first)
+                .context("the popup")?;
+            driver.new_tab().await?;
+            driver.switch_to_window(popup).await?;
+            eval(
+                &browser.driver,
+                "for (const kind of ['pointerup', 'keyup']) \
+                     window.addEventListener(kind, () => window.close());",
+            )
+            .await?;
+            browser.driver.hold_key(Key::Shift.into()).await?;
+
+            browser.reset(&mut Page(INPUT)).await?;
+            ensure_nothing_left(&browser.driver).await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
     /// The kept page hears the input let go of, and the test after it starts
     /// with none held, in the only window.
     #[tokio::test]
@@ -1074,6 +1112,80 @@ mod browser_tests {
             let error = format!("{error:#}");
             ensure!(
                 error.contains("watched") && !error.contains("unwatched"),
+                "{error}"
+            );
+            Ok(())
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A test that begins to watch only in a second tab does not answer for
+    /// what the recycled page threw in an earlier one, but does for what the
+    /// page throws from then on.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_watch_begun_in_a_second_tab_forgets_what_the_first_threw_before() -> Result<()> {
+        let mut browser = Browser::open().await?;
+
+        let result = async {
+            let watched = run_one::<Page>(
+                &mut browser,
+                None,
+                |driver, _| Box::pin(async move { driver.watch_for_errors().await }),
+                INPUT,
+                None,
+            )
+            .await;
+            watched.result?;
+
+            let stale = run_one::<Page>(
+                &mut browser,
+                watched.fixture,
+                |driver, _| Box::pin(async move { throw(driver, "stale").await }),
+                INPUT,
+                None,
+            )
+            .await;
+            stale.result?;
+
+            let second = run_one::<Page>(
+                &mut browser,
+                stale.fixture,
+                |driver, _| {
+                    Box::pin(async move {
+                        let first = driver.inner.window().await?;
+
+                        driver
+                            .in_second_tab(async || {
+                                driver.watch_for_errors().await?;
+
+                                let tab = driver.inner.window().await?;
+                                driver.inner.switch_to_window(first).await?;
+                                let seen = driver.error_seen().await?;
+                                ensure!(seen.is_none(), "the first page kept {seen:?}");
+                                throw(driver, "own").await?;
+                                driver.inner.switch_to_window(tab).await?;
+                                Ok(())
+                            })
+                            .await
+                            .context("in the second tab")
+                    })
+                },
+                INPUT,
+                None,
+            )
+            .await;
+            let error = second
+                .result
+                .err()
+                .context("a throw after the watch began did not fail the test")?;
+            let error = format!("{error:#}");
+            ensure!(
+                error.contains("own")
+                    && !error.contains("stale")
+                    && !error.contains("in the second tab"),
                 "{error}"
             );
             Ok(())
