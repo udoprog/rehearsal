@@ -83,6 +83,8 @@ impl Holding {
 pub(crate) struct Browser {
     pub(crate) webdriver: Driver,
     pub(crate) driver: TestDriver,
+    /// The tab the last [`Browser::reset`] opened.
+    tab: Option<WindowHandle>,
     /// [`driver::oom_kills`] when the browser opened.
     pub(crate) oom_kills: Option<u64>,
     /// Its slot in the machine-wide budget, given back once everything above
@@ -178,6 +180,7 @@ impl Browser {
             webdriver,
             oom_kills: driver::oom_kills(),
             slot: None,
+            tab: None,
             driver: TestDriver {
                 inner: driver,
                 wait_timeout: WAIT_TIMEOUT,
@@ -196,10 +199,81 @@ impl Browser {
         self.driver.waiting.clear();
         self.driver.watching.store(false, Ordering::Relaxed);
         self.driver.threw_before().clear();
-        // A drag the last test left held is not this test's to let go of where
-        // the pointer is: its release_all_input must not send a pointerup into
-        // a page that never saw the press.
-        self.driver.holding.set(false);
+    }
+
+    /// Let go of the input the last test left held, and close every window but
+    /// the tab it was given, or another where it closed that one. The driver is
+    /// left in the window kept, which is returned.
+    async fn clear_session(&self) -> Result<WindowHandle> {
+        let driver = &self.driver.inner;
+        let windows = driver.windows().await?;
+
+        let kept = self
+            .tab
+            .as_ref()
+            .filter(|tab| windows.contains(tab))
+            .or(windows.first())
+            .context("the browser has no window open")?
+            .clone();
+
+        // Firefox keeps what is held apart for every window, so it is let go of
+        // in the one the test ended in as well as in the one kept.
+        if let Some(current) = unless_closed(driver.window().await)?
+            && current != kept
+        {
+            self.let_go().await?;
+        }
+
+        for window in windows {
+            if window == kept {
+                continue;
+            }
+
+            if unless_closed(driver.switch_to_window(window).await)?.is_some() {
+                unless_closed(driver.close_window().await)?;
+            }
+        }
+
+        driver.switch_to_window(kept.clone()).await?;
+        self.let_go().await?;
+        Ok(kept)
+    }
+
+    /// Let go of every key and button held in the current window, from outside
+    /// any frame of it, since the one the test was in may be gone.
+    async fn let_go(&self) -> Result<()> {
+        let driver = &self.driver.inner;
+        driver.enter_default_frame().await?;
+
+        if self.driver.holding.take() {
+            driver.action_chain().release().perform().await?;
+            self.dismiss_dialog().await?;
+        }
+
+        driver.action_chain().reset_actions().await?;
+        self.dismiss_dialog().await
+    }
+
+    /// Dismiss the dialog a page may have raised on hearing the input let go,
+    /// which would fail the next command.
+    async fn dismiss_dialog(&self) -> Result<()> {
+        match self.driver.inner.dismiss_alert().await {
+            Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchAlert(..)) => {
+                Ok(())
+            }
+            dismissed => Ok(dismissed?),
+        }
+    }
+
+    /// Ready the page the last test left for [`Fixture::recycle`]. Returns
+    /// `false` where the test closed its tab, so there is no page to recycle.
+    ///
+    /// The last test's state is cleared here rather than after the hook, which
+    /// may itself start what the next test needs, such as the error watch.
+    async fn keep_page(&self) -> Result<bool> {
+        self.clear_state();
+        let kept = self.clear_session().await?;
+        Ok(self.tab.as_ref() == Some(&kept))
     }
 
     /// Put the browser on a fresh tab, let `fixture` prepare it, then go to
@@ -211,12 +285,15 @@ impl Browser {
     async fn reset<F: Fixture>(&mut self, fixture: &mut F) -> Result<()> {
         self.clear_state();
         phase(Phase::TabReset, async {
-            let old = self.driver.inner.window().await?;
+            // Input is let go of on the old page, so that the fresh one hears
+            // nothing of it.
+            let old = self.clear_session().await?;
             let fresh = self.driver.inner.new_tab().await?;
             self.driver.inner.switch_to_window(fresh.clone()).await?;
             self.driver.inner.switch_to_window(old).await?;
             self.driver.inner.close_window().await?;
-            self.driver.inner.switch_to_window(fresh).await?;
+            self.driver.inner.switch_to_window(fresh.clone()).await?;
+            self.tab = Some(fresh);
             // Only now that the page is gone, so that it cannot start another
             // download into the emptied directory.
             empty_dir(self.driver.downloads.path())?;
@@ -229,10 +306,11 @@ impl Browser {
         Ok(())
     }
 
-    /// Clear per-test runner state on a browser whose fixture was recycled,
-    /// keeping the current tab and document.
+    /// Ready a browser whose fixture was recycled, keeping the current tab and
+    /// document. The last test's state is gone already, and what
+    /// [`Fixture::recycle`] set up is left alone; see [`Browser::keep_page`].
     async fn reset_recycled(&mut self) -> Result<()> {
-        self.clear_state();
+        self.driver.waiting.clear();
         empty_dir(self.driver.downloads.path())?;
         phase(Phase::TabReset, async {
             self.driver.inner.enter_default_frame().await?;
@@ -312,6 +390,14 @@ pub(crate) fn gone(removed: std::io::Result<()>) -> std::io::Result<()> {
     match removed {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         removed => removed,
+    }
+}
+
+/// What a command to a window answered, or `None` where the window has closed.
+fn unless_closed<T>(answer: WebDriverResult<T>) -> WebDriverResult<Option<T>> {
+    match answer {
+        Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchWindow(..)) => Ok(None),
+        answer => answer.map(Some),
     }
 }
 
@@ -486,13 +572,14 @@ pub(crate) async fn run_one<F: Fixture>(
     let mut began = time::Instant::now();
 
     if let Some(mut prev) = kept {
-        browser.driver.waiting.clear();
-        match phase(
-            Phase::FixtureRecycle,
-            prev.recycle(&mut browser.driver, &setup),
-        )
-        .await
-        {
+        let recycled = phase(Phase::FixtureRecycle, async {
+            let kept = browser.keep_page().await;
+            began = time::Instant::now();
+            Ok(kept? && prev.recycle(&mut browser.driver, &setup).await?)
+        })
+        .await;
+
+        match recycled {
             Ok(true) => {
                 recycled_fixture = Some(prev);
             }
@@ -554,7 +641,13 @@ pub(crate) async fn run_one<F: Fixture>(
     };
 
     let result = match prepared {
-        Ok(()) => phase(Phase::Body, drive_one(browser, &mut fixture, start, limit)).await,
+        Ok(()) => {
+            phase(
+                Phase::Body,
+                drive_one(browser, &mut fixture, recycled, start, limit),
+            )
+            .await
+        }
         Err(error) => Err(error),
     };
 
@@ -625,6 +718,7 @@ fn write_chain(errors: &mut String, label: &str, error: &anyhow::Error) -> std::
 async fn drive_one<F: Fixture>(
     browser: &mut Browser,
     fixture: &mut F,
+    recycled: bool,
     start: crate::harness::Start<F>,
     limit: Option<Duration>,
 ) -> Result<()> {
@@ -663,6 +757,8 @@ async fn drive_one<F: Fixture>(
     };
 
     match outcome {
+        // A recycled page may still be watched for a test before this one.
+        Ok(Ok(Ok(()))) if recycled && !driver.watching.load(Ordering::Relaxed) => Ok(()),
         Ok(Ok(Ok(()))) => driver.ensure_no_errors().await,
         Ok(Ok(result)) => result,
         Ok(Err(panicked)) => bail!("the test panicked: {}", panic_message(&panicked)),
@@ -696,9 +792,363 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> &str {
 
 #[cfg(test)]
 mod browser_tests {
-    use anyhow::{Context, Result, ensure};
+    use std::sync::atomic::Ordering;
 
-    use super::{Browser, empty_dir, gone, remove, write_chain};
+    use anyhow::{Context, Result, ensure};
+    use thirtyfour::Key;
+
+    use super::{Browser, empty_dir, gone, remove, run_one, write_chain};
+    use crate::{Fixture, TestDriver};
+
+    /// The page at an address, kept for the next test.
+    struct Page(&'static str);
+
+    impl Fixture for Page {
+        type Setup = &'static str;
+
+        async fn start(url: &'static str) -> Result<Self> {
+            Ok(Self(url))
+        }
+
+        fn url(&self) -> String {
+            self.0.to_owned()
+        }
+
+        async fn recycle(&mut self, _: &mut TestDriver, _: &&'static str) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn quit(self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A page with something to press, noting what is let go of in it and what
+    /// was held when the pointer last moved.
+    const INPUT: &str = "data:text/html,<p id='pad'>pad</p>\
+        <iframe id='child' srcdoc='<p>inside</p>'></iframe>\
+        <script>\
+        window.heard = [];\
+        for (const kind of ['pointerup', 'keyup'])\
+            document.addEventListener(kind, () => heard.push(kind));\
+        document.addEventListener('pointermove', e => { window.moved = [e.buttons, e.altKey]; });\
+        </script>";
+
+    async fn eval(driver: &TestDriver, script: &str) -> Result<serde_json::Value> {
+        let value = driver.inner.execute(script, Vec::new()).await?;
+        Ok(value.json().clone())
+    }
+
+    /// Leave a button and a key held, and a second window open.
+    async fn leave_input_and_window(driver: &TestDriver) -> Result<()> {
+        driver.find_one_by("#pad").await?.drag_by(20, 0).await?;
+        driver.hold_key(Key::Alt.into()).await?;
+        eval(driver, "window.open('about:blank');").await?;
+        let windows = driver.inner.windows().await?.len();
+        ensure!(windows == 2, "{windows} windows open");
+        Ok(())
+    }
+
+    /// Nothing [`leave_input_and_window`] left is here.
+    async fn ensure_nothing_left(driver: &TestDriver) -> Result<()> {
+        let windows = driver.inner.windows().await?.len();
+        ensure!(windows == 1, "{windows} windows open");
+
+        driver.find_one_by("#pad").await?.hover().await?;
+        let moved = eval(driver, "return window.moved;").await?;
+        ensure!(
+            moved == serde_json::json!([0, false]),
+            "the pointer moved with buttons and alt {moved}"
+        );
+        Ok(())
+    }
+
+    async fn throw(driver: &TestDriver, message: &str) -> Result<()> {
+        let script = format!(
+            "const script = document.createElement('script'); \
+             script.textContent = \"throw new Error('{message}')\"; \
+             document.body.appendChild(script);"
+        );
+        eval(driver, &script).await?;
+        Ok(())
+    }
+
+    async fn close(browser: Browser, result: Result<()>) -> Result<()> {
+        match (result, browser.close().await) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
+            (Err(error), Err(cleanup)) => Err(super::driver::with_cleanup(error, Err(cleanup))),
+        }
+    }
+
+    /// Chrome keeps what is held for the whole session, so a fresh tab alone
+    /// does not take it from the next test.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_reset_lets_go_of_input_and_closes_other_windows() -> Result<()> {
+        let mut browser = Browser::open().await?;
+
+        let result = async {
+            browser.reset(&mut Page(INPUT)).await?;
+            leave_input_and_window(&browser.driver).await?;
+
+            browser.reset(&mut Page(INPUT)).await?;
+            let heard = eval(&browser.driver, "return window.heard;").await?;
+            ensure!(
+                heard == serde_json::json!([]),
+                "the fresh page heard {heard}"
+            );
+            ensure_nothing_left(&browser.driver).await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A page asking something when the drag held over it is let go of does not
+    /// fail the test after.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_dialog_raised_by_letting_go_is_dismissed() -> Result<()> {
+        let mut browser = Browser::open().await?;
+
+        let result = async {
+            browser.reset(&mut Page(INPUT)).await?;
+            eval(
+                &browser.driver,
+                "for (const kind of ['pointerup', 'keyup']) \
+                     document.addEventListener(kind, () => confirm(kind));",
+            )
+            .await?;
+            leave_input_and_window(&browser.driver).await?;
+
+            browser.reset(&mut Page(INPUT)).await?;
+            ensure_nothing_left(&browser.driver).await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// The kept page hears the input let go of, and the test after it starts
+    /// with none held, in the only window.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_recycled_page_is_let_go_of_and_left_alone_in_the_browser() -> Result<()> {
+        let mut browser = Browser::open().await?;
+
+        let result = async {
+            let first = run_one::<Page>(
+                &mut browser,
+                None,
+                |driver, _| {
+                    Box::pin(async move {
+                        leave_input_and_window(driver).await?;
+                        let frame = driver.find_one_by("#child").await?;
+                        frame.inner.enter_frame().await?;
+                        Ok(())
+                    })
+                },
+                INPUT,
+                None,
+            )
+            .await;
+            first.result?;
+
+            let second = run_one::<Page>(
+                &mut browser,
+                first.fixture,
+                |driver, _| {
+                    Box::pin(async move {
+                        let heard = eval(driver, "return window.heard.sort();").await?;
+                        ensure!(
+                            heard == serde_json::json!(["keyup", "pointerup"]),
+                            "the kept page heard {heard}"
+                        );
+                        ensure_nothing_left(driver).await
+                    })
+                },
+                INPUT,
+                None,
+            )
+            .await;
+            ensure!(second.warnings.is_empty(), "{:?}", second.warnings);
+            second.result
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A test that closed its own tab left no page to recycle, whatever other
+    /// window it left open.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_fixture_whose_tab_was_closed_is_not_recycled() -> Result<()> {
+        let mut browser = Browser::open().await?;
+
+        let result = async {
+            let first = run_one::<Page>(
+                &mut browser,
+                None,
+                |driver, _| {
+                    Box::pin(async move {
+                        let other = driver.inner.new_tab().await?;
+                        driver.inner.close_window().await?;
+                        driver.inner.switch_to_window(other).await?;
+                        Ok(())
+                    })
+                },
+                INPUT,
+                None,
+            )
+            .await;
+            first.result?;
+
+            let second = run_one::<Page>(
+                &mut browser,
+                first.fixture,
+                |driver, _| Box::pin(async move { ensure_nothing_left(driver).await }),
+                INPUT,
+                None,
+            )
+            .await;
+            ensure!(second.warnings.is_empty(), "{:?}", second.warnings);
+            second.result
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// The listeners of a test that watched outlive it on a recycled page. What
+    /// they hear fails neither a test that does not watch, nor one that begins
+    /// to only later.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_recycled_page_is_checked_only_for_a_test_that_watches() -> Result<()> {
+        let mut browser = Browser::open().await?;
+
+        let result = async {
+            let watched = run_one::<Page>(
+                &mut browser,
+                None,
+                |driver, _| Box::pin(async move { driver.watch_for_errors().await }),
+                INPUT,
+                None,
+            )
+            .await;
+            watched.result?;
+
+            let unwatched = run_one::<Page>(
+                &mut browser,
+                watched.fixture,
+                |driver, _| Box::pin(async move { throw(driver, "unwatched").await }),
+                INPUT,
+                None,
+            )
+            .await;
+            unwatched
+                .result
+                .context("a test that does not watch failed on a throw")?;
+
+            let again = run_one::<Page>(
+                &mut browser,
+                unwatched.fixture,
+                |driver, _| {
+                    Box::pin(async move {
+                        driver.watch_for_errors().await?;
+                        let seen = driver.error_seen().await?;
+                        ensure!(seen.is_none(), "watching began with {seen:?}");
+                        throw(driver, "watched").await
+                    })
+                },
+                INPUT,
+                None,
+            )
+            .await;
+            let error = again
+                .result
+                .err()
+                .context("a throw did not fail the test watching for it")?;
+            let error = format!("{error:#}");
+            ensure!(
+                error.contains("watched") && !error.contains("unwatched"),
+                "{error}"
+            );
+            Ok(())
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A watch started while recycling is the next test's: it finds nothing of
+    /// the test before, and a throw fails the test it was started for.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_watch_started_while_recycling_is_kept_for_the_test() -> Result<()> {
+        struct Watched;
+
+        impl Fixture for Watched {
+            type Setup = ();
+
+            async fn start((): ()) -> Result<Self> {
+                Ok(Self)
+            }
+
+            fn url(&self) -> String {
+                INPUT.to_owned()
+            }
+
+            async fn recycle(&mut self, driver: &mut TestDriver, (): &()) -> Result<bool> {
+                ensure!(
+                    !driver.watching.load(Ordering::Relaxed),
+                    "still watching for the test before"
+                );
+                driver.watch_for_errors().await?;
+                Ok(true)
+            }
+
+            async fn quit(self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut browser = Browser::open().await?;
+
+        let result = async {
+            let first = run_one::<Watched>(
+                &mut browser,
+                None,
+                |driver, _| Box::pin(async move { driver.watch_for_errors().await }),
+                (),
+                None,
+            )
+            .await;
+            first.result?;
+
+            let second = run_one::<Watched>(
+                &mut browser,
+                first.fixture,
+                |driver, _| Box::pin(async move { throw(driver, "thrown").await }),
+                (),
+                None,
+            )
+            .await;
+            ensure!(second.warnings.is_empty(), "{:?}", second.warnings);
+            let error = second
+                .result
+                .err()
+                .context("a throw did not fail the test recycling watched for")?;
+            let error = format!("{error:#}");
+            ensure!(error.contains("the page threw"), "{error}");
+            Ok(())
+        }
+        .await;
+
+        close(browser, result).await
+    }
 
     /// Whatever a test left among its downloads is removed, and nothing that a
     /// symlink there points at.
@@ -776,24 +1226,6 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_reset_discards_the_preceding_document() -> Result<()> {
-        struct Page(&'static str);
-
-        impl crate::Fixture for Page {
-            type Setup = ();
-
-            async fn start((): ()) -> Result<Self> {
-                anyhow::bail!("not started by the runner")
-            }
-
-            fn url(&self) -> String {
-                self.0.to_owned()
-            }
-
-            async fn quit(self) -> Result<()> {
-                Ok(())
-            }
-        }
-
         let mut browser = Browser::open().await?;
 
         let result = async {
@@ -846,7 +1278,6 @@ mod browser_tests {
         use tokio::task::JoinHandle;
 
         use crate::timings::{Phase, Timings, within};
-        use crate::{Fixture, TestDriver};
 
         #[derive(Clone, Default)]
         struct CookieSetup {
@@ -1046,10 +1477,9 @@ mod browser_tests {
     async fn a_recycled_fixture_keeps_its_page_and_clears_per_test_state() -> Result<()> {
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
-        use std::sync::atomic::Ordering;
 
+        use crate::WINDOW;
         use crate::timings::{Phase, Timings, within};
-        use crate::{Fixture, TestDriver, WINDOW};
 
         #[derive(Clone, Copy, Default)]
         enum Mode {
@@ -1124,7 +1554,7 @@ mod browser_tests {
                         driver.set_window_size(900, 700).await?;
                         std::fs::write(driver.downloads().join("leftover.txt"), b"old")?;
                         driver.watch_for_errors().await?;
-                        driver.holding.set(true);
+                        driver.find_one_by("#child").await?.drag_by(4, 0).await?;
                         driver.waiting.on("stale-wait");
                         let frame = driver.find_one_by("#child").await?;
                         frame.inner.enter_frame().await?;

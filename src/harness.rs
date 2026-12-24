@@ -2416,8 +2416,8 @@ fn program() -> String {
 /// cargo put the executable: see [`TestExe`] for tests, and for the examples
 /// newer versions of cargo put among them. Other examples are in `examples`, as
 /// `<name>-<hash>` when built by `cargo test` and as a bare `<name>` when built
-/// by `cargo run`. When neither holds, or cargo did not start this run, the executable itself
-/// is the one command sure to run this suite and nothing else.
+/// by `cargo run`. When neither holds, or cargo did not start this run, the
+/// executable itself is the one command sure to run this suite and nothing else.
 fn rerun_hint(package: Option<&str>, exe: Option<&std::path::Path>) -> String {
     const FLAG: &str = "--last-session";
 

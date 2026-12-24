@@ -102,8 +102,35 @@ impl TestDriver {
     /// [`Self::in_second_window`] start it again on the page they arrive at,
     /// and a test that never asked for it is left unwatched by them.
     pub async fn watch_for_errors(&self) -> Result<()> {
-        self.watching.store(true, Ordering::Relaxed);
+        if !self.watching.load(Ordering::Relaxed) {
+            self.forget_stale_errors().await?;
+            self.watching.store(true, Ordering::Relaxed);
+        }
+
         self.install_watch().await
+    }
+
+    /// Forget what a page kept from an earlier test threw before this test
+    /// began to watch it: the listeners that test installed are still there.
+    async fn forget_stale_errors(&self) -> Result<()> {
+        self.inner
+            .execute(
+                "const forget = view => { \
+                     let page; \
+                     try { page = view.document; } catch (e) { return; } \
+                     const body = page.body; \
+                     if (body && body.hasAttribute('data-watching')) { \
+                         body.removeAttribute('data-threw'); \
+                     } \
+                     for (const frame of page.querySelectorAll('iframe, frame')) { \
+                         if (frame.contentWindow) { forget(frame.contentWindow); } \
+                     } \
+                 }; \
+                 forget(window.top);",
+                Vec::new(),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Watch the page this has just navigated to, if the test is watching.
@@ -238,9 +265,10 @@ impl TestDriver {
     }
 
     /// **Fail if the page threw** since [`Self::watch_for_errors`], saying
-    /// what it threw. The runner asks the same once a test has passed; this
-    /// is for asking it at a point of the test's own choosing, such as before
-    /// a step that would hide what went wrong.
+    /// what it threw. The runner asks the same once a test has passed, though
+    /// of a [recycled](crate::Fixture::recycle) page only if the test watches
+    /// it; this is for asking it at a point of the test's own choosing, such as
+    /// before a step that would hide what went wrong.
     pub async fn ensure_no_errors(&self) -> Result<()> {
         match self.error_seen().await? {
             Some(threw) => bail!("the page threw: {threw}"),

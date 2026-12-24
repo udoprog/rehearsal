@@ -291,8 +291,11 @@ pub trait Fixture: Sized + 'static {
     /// Called on a kept fixture after a passing test when the runner keeps its
     /// browser for another test. Returning `Ok(true)` keeps the current tab and
     /// skips [`Fixture::start`] and navigation while still clearing per-test
-    /// runner state; returning `Ok(false)` (the default) or an error quits this
-    /// fixture and starts a fresh one on a new tab. A recycled fixture is not
+    /// runner state. Before this is called, what the last test left held is let
+    /// go of and every window but its own tab is closed; where it closed that
+    /// tab, this is not called and a fresh fixture is started. Returning
+    /// `Ok(false)` (the default) or an error quits this fixture and starts a
+    /// fresh one on a new tab. A recycled fixture is not
     /// [prepared](Fixture::prepare): set what the next test needs here.
     fn recycle(
         &mut self,
