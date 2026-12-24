@@ -431,11 +431,34 @@ impl<F: Fixture> Suite<F> {
 
         let frontend = self.config.frontend;
         let frontend_env = self.config.frontend_env;
+        let cancel = Rc::new(Cancel::default());
 
-        runtime.block_on(async move {
-            crate::dist::build(&frontend, &frontend_env).await?;
-            drive(chosen, ignored, &options, timeout).await
-        })
+        let result = runtime.block_on(async {
+            let mut signals = Signals::install()?;
+
+            let built = supervise(
+                async || signals.recv().await,
+                &cancel,
+                "interrupted: stopping the frontend build, no test was run",
+                crate::dist::build(&frontend, &frontend_env, cancel.wait()),
+            )
+            .await
+            .transpose()?;
+
+            if built != Some(true) || cancel.stopped() {
+                return Ok(false);
+            }
+
+            drive(chosen, ignored, &options, timeout, &mut signals, &cancel).await
+        });
+
+        // Dropping the runtime waits for blocking work a test left behind,
+        // which nothing could then interrupt.
+        if cancel.stopped() {
+            runtime.shutdown_background();
+        }
+
+        result
     }
 }
 
@@ -468,12 +491,15 @@ fn split_ignored<F: Fixture>(
 
 /// Run `tests`, at most [`Options::parallel`] of them at once, reporting each as
 /// it finishes, and say of `ignored` that it was left out. `timeout` is the
-/// per-test cap in seconds, zero for none.
+/// per-test cap in seconds, zero for none. The first of `signals` stops the
+/// run through `cancel`, and the second ends it.
 async fn drive<F: Fixture>(
     tests: Vec<Test<F>>,
     ignored: Vec<(String, Ignored)>,
     options: &Options,
     timeout: u16,
+    signals: &mut Signals,
+    cancel: &Rc<Cancel>,
 ) -> Result<bool> {
     let started = Instant::now();
     let total = tests.len();
@@ -494,7 +520,6 @@ async fn drive<F: Fixture>(
 
     let queue = Rc::new(RefCell::new(VecDeque::from(tests)));
     let report = Rc::new(RefCell::new(Report::new(session)));
-    let cancel = Rc::new(Cancel::default());
 
     let grace = Duration::from_secs(u64::from(options.grace));
 
@@ -503,39 +528,32 @@ async fn drive<F: Fixture>(
         seconds => Some(Duration::from_secs(u64::from(seconds))),
     };
 
-    let mut workers = (0..usize::from(options.parallel).min(total.max(1)))
-        .map(|_| worker(queue.clone(), report.clone(), cancel.clone(), grace, limit))
-        .collect::<FuturesUnordered<_>>();
-
-    let mut interrupt = pin!(interrupted()?);
-
     // A worker that gives up is handed back only once the others have finished
     // and the session is saved, so `--last-session` can still pick the run up.
     let mut gave_up = None;
 
-    loop {
-        tokio::select! {
-            result = workers.next() => match result {
-                Some(Ok(())) => {}
-                Some(Err(error)) => {
-                    eprintln!("a worker gave up: {error:?}");
-                    gave_up.get_or_insert(error);
-                }
-                None => break,
-            },
-            result = &mut interrupt, if !cancel.stopped() => {
-                result?;
+    let running = async {
+        let mut workers = (0..usize::from(options.parallel).min(total.max(1)))
+            .map(|_| worker(queue.clone(), report.clone(), cancel.clone(), grace, limit))
+            .collect::<FuturesUnordered<_>>();
 
-                println!(
-                    "\ninterrupted: finishing what is running, then saving the session \
-                     (giving it {}s)",
-                    options.grace
-                );
-
-                cancel.stop();
+        while let Some(result) = workers.next().await {
+            if let Err(error) = result {
+                eprintln!("a worker gave up: {error:?}");
+                gave_up.get_or_insert(error);
             }
         }
-    }
+    };
+
+    let interrupted = format!(
+        "interrupted: finishing what is running, then saving the session (giving it {}s; \
+         interrupt again to end it now)",
+        options.grace
+    );
+
+    // Where a second signal ends it, the workers are dropped here, and every
+    // browser with them, which kills its driver's process group.
+    supervise(async || signals.recv().await, cancel, &interrupted, running).await;
 
     // A worker that found no browser slot left its test for the others; if
     // they ran everything after all, that is worth saying but not a failure.
@@ -641,63 +659,171 @@ async fn drive<F: Fixture>(
     Ok(ok)
 }
 
-/// Resolves on the first signal that asks this run to stop while leaving what
-/// is already running room to finish: Ctrl-C, or SIGTERM, which is how an
-/// outer `timeout` and most supervisors end a process (see `run_lock`'s note
-/// on the outer `timeout` this suite is usually run under).
+/// The signals that ask this run to stop: Ctrl-C, SIGTERM, which is how an
+/// outer `timeout` and most supervisors end a process, and SIGHUP, which is how
+/// a closed terminal does.
 ///
-/// Ctrl-C was already caught this way before SIGTERM joined it here, which is
-/// why only SIGTERM is new: both signals default to ending the process at
-/// once -- no unwind, no [`Drop`] -- and awaiting [`tokio::signal::ctrl_c`] is
-/// what already stood between a Ctrl-C and that. Nothing stood between a
-/// SIGTERM and it, which is exactly the gap that left a browser's driver --
-/// and the browser under it -- running for days after a run that never got
-/// the chance to close them.
+/// Each ends the process at once by default, with no unwind and no [`Drop`],
+/// which leaves the browsers' drivers running: they are in process groups of
+/// their own. Once installed, a signal does nothing unless it is received here.
 #[cfg(unix)]
-fn interrupted() -> Result<impl Future<Output = Result<()>>> {
-    use tokio::signal::unix::{SignalKind, signal};
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    /// `None` where the run was started with SIGHUP ignored, as `nohup` does,
+    /// and so is meant to outlive its terminal.
+    hangup: Option<tokio::signal::unix::Signal>,
+}
 
-    let mut term = signal(SignalKind::terminate()).context("installing a SIGTERM handler")?;
-    let mut interrupt = signal(SignalKind::interrupt()).context("installing a SIGINT handler")?;
+#[cfg(unix)]
+impl Signals {
+    fn install() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
 
-    Ok(async move {
+        let hangup = if ignored(libc::SIGHUP) {
+            None
+        } else {
+            Some(signal(SignalKind::hangup()).context("installing a SIGHUP handler")?)
+        };
+
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).context("installing a SIGINT handler")?,
+            terminate: signal(SignalKind::terminate()).context("installing a SIGTERM handler")?,
+            hangup,
+        })
+    }
+
+    /// Resolves on the next signal, or at once on one that has arrived since
+    /// the last.
+    async fn recv(&mut self) {
+        let Self {
+            interrupt,
+            terminate,
+            hangup,
+        } = self;
+
+        let hangup = async {
+            match hangup {
+                Some(hangup) => hangup.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+
         tokio::select! {
-            _ = interrupt.recv() => Ok(()),
-            _ = term.recv() => Ok(()),
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup => {}
         }
-    })
+    }
+}
+
+/// Whether this process ignores `signal`.
+#[cfg(unix)]
+fn ignored(signal: i32) -> bool {
+    // SAFETY: an all-zero sigaction is a valid value for the call to fill.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: a null new action changes nothing, and `current` outlives the call.
+    let read = unsafe { libc::sigaction(signal, std::ptr::null(), &mut current) };
+    read == 0 && current.sa_sigaction == libc::SIG_IGN
 }
 
 #[cfg(not(unix))]
-fn interrupted() -> Result<impl Future<Output = Result<()>>> {
-    Ok(async { tokio::signal::ctrl_c().await.context("waiting for Ctrl-C") })
+struct Signals;
+
+#[cfg(not(unix))]
+impl Signals {
+    fn install() -> Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, "waiting for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// How soon after the first signal another is taken for the same request.
+/// `timeout` signals its child and then the group the child is in, and a closing
+/// terminal can hang up both through the shell and by itself.
+const SAME_REQUEST: Duration = Duration::from_millis(500);
+
+/// Run `work` to its end and hand back its answer. The first `signal` is said
+/// as `interrupted` and asks `work` to stop through `cancel`; the second drops
+/// `work` where it stands and answers `None`.
+async fn supervise<T>(
+    mut signal: impl AsyncFnMut(),
+    cancel: &Cancel,
+    interrupted: &str,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = pin!(work);
+
+    loop {
+        tokio::select! {
+            biased;
+            answer = work.as_mut() => return Some(answer),
+            () = signal() => match cancel.since() {
+                None => {
+                    say(format_args!("\n{interrupted}"));
+                    cancel.stop();
+                }
+                Some(since) if since < SAME_REQUEST => {}
+                Some(_) => {
+                    say(format_args!("\ninterrupted again: ending the run now"));
+                    return None;
+                }
+            },
+        }
+    }
+}
+
+/// Print a line where somebody may no longer be reading: `println!` panics once
+/// the terminal is closed.
+fn say(line: std::fmt::Arguments<'_>) {
+    _ = writeln!(std::io::stdout(), "{line}");
 }
 
 /// Set when the run is asked to stop, and what a worker waits on to hear it.
 #[derive(Default)]
 struct Cancel {
-    stopped: Cell<bool>,
+    stopped: Cell<Option<tokio::time::Instant>>,
     woken: tokio::sync::Notify,
 }
 
 impl Cancel {
     fn stopped(&self) -> bool {
-        self.stopped.get()
+        self.stopped.get().is_some()
+    }
+
+    /// How long ago the run was asked to stop, if it has been.
+    fn since(&self) -> Option<Duration> {
+        self.stopped.get().map(|at| at.elapsed())
     }
 
     fn stop(&self) {
-        self.stopped.set(true);
+        if !self.stopped() {
+            self.stopped.set(Some(tokio::time::Instant::now()));
+        }
+
         self.woken.notify_waiters();
     }
 
     /// Resolves once the run has been asked to stop, and at once if it already
     /// has.
     async fn wait(&self) {
-        if self.stopped.get() {
-            return;
+        while !self.stopped() {
+            self.woken.notified().await;
         }
+    }
 
-        self.woken.notified().await;
+    /// Resolves once `grace` has passed since the run was asked to stop,
+    /// however late this is called.
+    async fn expired(&self, grace: Duration) {
+        self.wait().await;
+        let since = self.since().unwrap_or_default();
+        tokio::time::sleep(grace.saturating_sub(since)).await;
     }
 }
 
@@ -789,9 +915,18 @@ fn settle(report: &RefCell<Report>, closing: Result<Option<anyhow::Error>>) -> R
 }
 
 /// Take down a kept fixture whose browser is retiring, warning rather than
-/// aborting if `quit` fails.
+/// aborting if `quit` fails or is still going after [`CLEANUP_MARGIN`].
 async fn quit_retired<F: Fixture>(report: &RefCell<Report>, fixture: F, after: &str) {
-    if let Err(error) = fixture.quit().await {
+    let quit = tokio::time::timeout(CLEANUP_MARGIN, fixture.quit())
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "it was still quitting after {}s and was dropped",
+                CLEANUP_MARGIN.as_secs()
+            ))
+        });
+
+    if let Err(error) = quit {
         report
             .borrow_mut()
             .warn(error.context(format!("quitting the fixture {after}")));
@@ -854,10 +989,11 @@ impl Seat for crate::Browser {
 /// One browser, and the tests it takes off the queue until there are none or
 /// the run is stopped.
 ///
-/// A stop does not cut a test short: it is given `grace` to reach its own end,
-/// and what it answers in that time counts. Only a test still running when the
-/// grace is up is dropped, and that one is left as it was found - not run,
-/// rather than a failure it did not earn.
+/// A stop does not cut a test short: it is given until `grace` after the stop to
+/// reach its own end, and what it answers in that time counts. Only a test still
+/// running when the grace is up is dropped, and that one is left as it was
+/// found - not run, rather than a failure it did not earn. A test whose browser
+/// is still opening has not started, and never does.
 async fn worker<F: Fixture>(
     queue: Rc<RefCell<VecDeque<Test<F>>>>,
     report: Rc<RefCell<Report>>,
@@ -896,13 +1032,10 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
             None => {
                 used = 0;
                 let opening = crate::timings::within(timings.as_ref(), open_browser());
-                let stopped = async {
-                    cancel.wait().await;
-                    tokio::time::sleep(grace).await;
-                };
                 match tokio::select! {
+                    biased;
+                    () = cancel.wait() => None,
                     result = opening => Some(result),
-                    () = stopped => None,
                 } {
                     Some(Ok(browser)) => (browser, None),
                     // No slot came free in the machine's budget: every test
@@ -929,16 +1062,13 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
                         continue;
                     }
                     None => {
-                        println!("test {name} ... cut short during browser startup");
+                        say(format_args!(
+                            "test {name} ... cut short during browser startup"
+                        ));
                         break;
                     }
                 }
             }
-        };
-
-        let overrun = async {
-            cancel.wait().await;
-            tokio::time::sleep(grace).await;
         };
 
         let waiting = open.waiting();
@@ -967,7 +1097,7 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
 
         let finished = tokio::select! {
             outcome = running => Some(outcome),
-            () = overrun => None,
+            () = cancel.expired(grace) => None,
         };
 
         let Some(mut outcome) = finished else {
@@ -1289,6 +1419,251 @@ mod lifecycle_tests {
         assert_eq!(queue.borrow().len(), 1);
         assert_eq!(report.borrow().session.counts(), (0, 0, 2));
         assert!(report.borrow().failures.is_empty());
+    }
+
+    /// Passes its test after `body`, leaving a fixture that takes `quit` to go.
+    struct Slow {
+        body: Duration,
+    }
+
+    struct SlowQuit(Duration);
+
+    impl Fixture for SlowQuit {
+        type Setup = Duration;
+
+        async fn start(quit: Duration) -> Result<Self> {
+            Ok(Self(quit))
+        }
+
+        fn url(&self) -> String {
+            String::new()
+        }
+
+        async fn quit(self) -> Result<()> {
+            tokio::time::sleep(self.0).await;
+            Ok(())
+        }
+    }
+
+    impl Seat for Slow {
+        fn waiting(&self) -> crate::Waiting {
+            crate::Waiting::default()
+        }
+
+        async fn run<F: Fixture>(
+            &mut self,
+            _: Option<F>,
+            _: Start<F>,
+            setup: F::Setup,
+            _: Option<Duration>,
+        ) -> crate::RunOutcome<F> {
+            tokio::time::sleep(self.body).await;
+
+            crate::RunOutcome {
+                result: Ok(()),
+                fixture: F::start(setup).await.ok(),
+                warnings: Vec::new(),
+            }
+        }
+
+        async fn close(self) -> Result<Option<anyhow::Error>> {
+            Ok(None)
+        }
+    }
+
+    type SlowQueue = Rc<RefCell<VecDeque<Test<SlowQuit>>>>;
+
+    /// `first` and `second`, whose fixtures each take `quit` to go.
+    fn slow_queue(quit: Duration) -> SlowQueue {
+        Rc::new(RefCell::new(
+            ["first", "second"]
+                .into_iter()
+                .map(|name| Test {
+                    name: name.to_owned(),
+                    start: |_, _| Box::pin(async { Ok(()) }),
+                    setup: quit,
+                    ignored: None,
+                })
+                .collect(),
+        ))
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    /// **A fixture that never quits does not hold the run open**: it is
+    /// dropped once it has had its time, and that is a warning.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_fixture_quit_is_cut_off_with_a_warning() {
+        let report = report();
+        let began = tokio::time::Instant::now();
+
+        worker_with(
+            slow_queue(DAY),
+            report.clone(),
+            Rc::new(Cancel::default()),
+            30 * SECOND,
+            None,
+            || async { Ok(Slow { body: SECOND }) },
+        )
+        .await
+        .unwrap();
+
+        assert!(began.elapsed() <= CLEANUP_MARGIN + 3 * SECOND);
+
+        let report = report.borrow();
+        assert_eq!(report.session.counts(), (2, 0, 0));
+        assert_eq!(report.warnings.len(), 1);
+        let warning = format!("{:#}", report.warnings[0]);
+        assert!(warning.contains("quitting the fixture"), "{warning}");
+        assert!(warning.contains("still quitting after 30s"), "{warning}");
+    }
+
+    /// **A test whose browser had not opened by the stop is not started**, so
+    /// it takes no grace at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_a_browser_opens_starts_no_test() {
+        let report = report();
+        let cancel = Rc::new(Cancel::default());
+        let began = tokio::time::Instant::now();
+
+        let working = worker_with(
+            slow_queue(Duration::ZERO),
+            report.clone(),
+            cancel.clone(),
+            30 * SECOND,
+            None,
+            || async {
+                tokio::time::sleep(25 * SECOND).await;
+                Ok(Slow { body: 25 * SECOND })
+            },
+        );
+        let stopping = async {
+            tokio::time::sleep(5 * SECOND).await;
+            cancel.stop();
+        };
+
+        let (result, ()) = tokio::join!(working, stopping);
+        result.unwrap();
+
+        assert!(began.elapsed() < 6 * SECOND, "{:?}", began.elapsed());
+        assert_eq!(report.borrow().session.counts(), (0, 0, 2));
+    }
+
+    /// **The grace runs from the stop**: a test that ends within it counts, and
+    /// one still running when it is up is left not run.
+    #[tokio::test(start_paused = true)]
+    async fn a_running_test_has_the_grace_from_the_stop() {
+        for (body, took, counts) in [(30, 30, (1, 0, 1)), (100, 40, (0, 0, 2))] {
+            let report = report();
+            let cancel = Rc::new(Cancel::default());
+            let began = tokio::time::Instant::now();
+
+            let working = worker_with(
+                slow_queue(Duration::ZERO),
+                report.clone(),
+                cancel.clone(),
+                30 * SECOND,
+                None,
+                || async {
+                    Ok(Slow {
+                        body: body * SECOND,
+                    })
+                },
+            );
+            let stopping = async {
+                tokio::time::sleep(10 * SECOND).await;
+                cancel.stop();
+            };
+
+            let (result, ()) = tokio::join!(working, stopping);
+            result.unwrap();
+
+            assert_eq!(began.elapsed().as_secs(), took);
+            assert_eq!(report.borrow().session.counts(), counts);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_is_measured_from_the_stop_however_late_it_is_asked() {
+        let cancel = Cancel::default();
+        let began = tokio::time::Instant::now();
+
+        cancel.stop();
+        tokio::time::sleep(20 * SECOND).await;
+        cancel.stop();
+        cancel.expired(30 * SECOND).await;
+
+        assert_eq!(began.elapsed().as_secs(), 30);
+    }
+
+    /// Answers one signal at each of `at`, counted from the start, and then
+    /// none.
+    fn signals_at(at: &[Duration]) -> impl AsyncFnMut() {
+        let began = tokio::time::Instant::now();
+        let mut at = VecDeque::from(at.to_vec());
+
+        async move || {
+            let Some(&next) = at.front() else {
+                return std::future::pending().await;
+            };
+
+            tokio::time::sleep_until(began + next).await;
+            at.pop_front();
+        }
+    }
+
+    /// **The first signal asks and the second ends**, dropping what was still
+    /// running where it stands.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_signal_drops_what_the_first_did_not_stop() {
+        struct Dropped(Rc<Cell<bool>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let cancel = Cancel::default();
+        let dropped = Rc::new(Cell::new(false));
+        let guard = Dropped(dropped.clone());
+        let began = tokio::time::Instant::now();
+
+        let answer = supervise(
+            signals_at(&[5 * SECOND, 8 * SECOND]),
+            &cancel,
+            "interrupted",
+            async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            },
+        )
+        .await;
+
+        assert_eq!(answer, None);
+        assert!(cancel.stopped());
+        assert!(dropped.get());
+        assert_eq!(began.elapsed().as_secs(), 8);
+    }
+
+    /// **Two signals together are one request**, as `timeout` sends them, and
+    /// leave what is running its grace.
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_sent_twice_at_once_only_stops_the_run() {
+        let cancel = Cancel::default();
+
+        let answer = supervise(
+            signals_at(&[SECOND, SECOND, SECOND + SAME_REQUEST / 2]),
+            &cancel,
+            "interrupted",
+            async {
+                cancel.expired(30 * SECOND).await;
+                "finished"
+            },
+        )
+        .await;
+
+        assert_eq!(answer, Some("finished"));
     }
 
     #[derive(Clone, Default)]
@@ -1697,8 +2072,8 @@ mod lifecycle_tests {
     }
 }
 
-/// **`interrupted()` catches real SIGTERM and SIGINT, not just the in-process
-/// `Cancel` plumbing the tests above exercise.**
+/// **[`Signals`] catches real signals, not just the in-process `Cancel` plumbing
+/// the tests above exercise.**
 ///
 /// This needs two processes: catching a signal is a whole-process effect, and
 /// sending either signal to the thread running this test would take the entire
@@ -1721,31 +2096,50 @@ mod signal_tests {
     const WAIT: Duration = Duration::from_secs(10);
 
     #[test]
-    fn a_sigterm_resolves_interrupted_before_its_future_is_polled() {
-        catches(libc::SIGTERM);
+    fn a_sigterm_is_received_though_it_came_before_anything_waited() {
+        catches(
+            libc::SIGTERM,
+            "a_sigterm_is_received_though_it_came_before_anything_waited",
+        );
     }
 
     #[test]
-    fn a_sigint_resolves_interrupted_before_its_future_is_polled() {
-        catches(libc::SIGINT);
+    fn a_sigint_is_received_though_it_came_before_anything_waited() {
+        catches(
+            libc::SIGINT,
+            "a_sigint_is_received_though_it_came_before_anything_waited",
+        );
     }
 
-    fn catches(signal: i32) {
+    #[test]
+    fn a_sighup_is_received_though_it_came_before_anything_waited() {
+        catches(
+            libc::SIGHUP,
+            "a_sighup_is_received_though_it_came_before_anything_waited",
+        );
+    }
+
+    /// **A signal the process was started ignoring is told apart**, which is
+    /// what keeps a run under `nohup` going once its terminal closes. SIGUSR2
+    /// stands in for SIGHUP, since nothing else in this binary uses it.
+    #[test]
+    fn an_ignored_signal_is_told_from_one_that_is_not() {
+        assert!(!super::ignored(libc::SIGUSR2));
+        // SAFETY: ignoring a signal installs no handler of ours.
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_IGN) };
+        assert!(super::ignored(libc::SIGUSR2));
+        // SAFETY: as above, putting the default back.
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_DFL) };
+    }
+
+    fn catches(signal: i32, test: &str) {
         if std::env::var_os(CHILD_ENV).is_some() {
             child();
         }
 
         let exe = std::env::current_exe().expect("this test's own binary");
         let mut child = Command::new(exe)
-            .arg(match signal {
-                libc::SIGTERM => {
-                    "harness::signal_tests::a_sigterm_resolves_interrupted_before_its_future_is_polled"
-                }
-                libc::SIGINT => {
-                    "harness::signal_tests::a_sigint_resolves_interrupted_before_its_future_is_polled"
-                }
-                _ => unreachable!("only SIGTERM and SIGINT are tested"),
-            })
+            .arg(format!("harness::signal_tests::{test}"))
             .arg("--exact")
             .arg("--nocapture")
             .env(CHILD_ENV, "1")
@@ -1757,7 +2151,7 @@ mod signal_tests {
         // A guard, not a leaked-process test in its own right: if an
         // assertion below fires first, this still reaps what it started
         // rather than leaving a hung child behind for the next run to trip
-        // over -- the exact failure mode this whole card is about.
+        // over.
         struct KillOnDrop(std::process::Child);
         impl Drop for KillOnDrop {
             fn drop(&mut self) {
@@ -1816,18 +2210,22 @@ mod signal_tests {
     }
 
     /// The child half, run only inside the re-exec above: install the handlers,
-    /// announce readiness, wait for the parent to deliver a signal, then poll
-    /// the real `interrupted()` future. That order proves registration happened
-    /// before readiness rather than incidentally at the first poll.
+    /// announce readiness, wait for the parent to deliver a signal, then receive
+    /// it. That order proves registration happened before readiness rather than
+    /// incidentally at the first poll.
     fn child() -> ! {
+        // SAFETY: the default action is no handler of ours. The tests may
+        // themselves be run under `nohup`.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("building the child's runtime");
 
         runtime.block_on(async {
-            let interrupt =
-                super::interrupted().expect("installing handlers before announcing readiness");
+            let mut signals =
+                super::Signals::install().expect("installing handlers before announcing readiness");
 
             println!("{READY}");
             std::io::stdout().flush().expect("flushing armed");
@@ -1838,9 +2236,7 @@ mod signal_tests {
                 .await
                 .expect("waiting for the parent acknowledgement");
 
-            interrupt
-                .await
-                .expect("interrupted() failed instead of catching the signal");
+            signals.recv().await;
 
             println!("{CAUGHT}");
             std::io::stdout().flush().expect("flushing interrupted");
@@ -1853,7 +2249,7 @@ mod signal_tests {
 /// How many tests run at once unless the run says otherwise.
 const DEFAULT_PARALLEL: u16 = 2;
 
-/// How long a test that is already running is given to finish after a Ctrl-C,
+/// How long after a Ctrl-C a test that is already running is given to finish
 /// before it is dropped. Long enough for a test that is waiting on one last
 /// observation, short enough that a hung one does not hold the run open.
 const DEFAULT_GRACE: u16 = 30;
@@ -1878,7 +2274,8 @@ const DEFAULT_TIMEOUT: u16 = 30;
 /// **How much longer than `--timeout` the runner waits before it stops asking
 /// nicely.** The cap is applied inside the run, so that a test which overruns
 /// is still followed by its session being taken down; this is the room that
-/// takedown is given, after which the run drops the test where it stands.
+/// takedown is given, after which the run drops the test where it stands. A
+/// fixture kept past its test has as long to quit.
 const CLEANUP_MARGIN: Duration = Duration::from_secs(30);
 
 /// How long to wait for a peer runner before giving up.

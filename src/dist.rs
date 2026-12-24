@@ -1,8 +1,12 @@
 //! The frontend the suite serves, built by the suite rather than by hand.
 
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 use std::sync::OnceLock;
+#[cfg(unix)]
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
@@ -21,19 +25,27 @@ pub fn dist() -> Result<&'static Path> {
     Ok(dist.as_path())
 }
 
-/// Build the frontend, once, for the whole run.
-pub(crate) async fn build(frontend: &Frontend, env: &[(OsString, OsString)]) -> Result<()> {
+/// Build the frontend, once, for the whole run. Answers whether it is there to
+/// be served, which it is not where `stop` resolved before it was built.
+pub(crate) async fn build(
+    frontend: &Frontend,
+    env: &[(OsString, OsString)],
+    stop: impl Future<Output = ()>,
+) -> Result<bool> {
     if DIST.get().is_some() {
-        return Ok(());
+        return Ok(true);
     }
 
     let Some((tool, dir)) = builder(frontend) else {
-        return Ok(());
+        return Ok(true);
     };
 
-    let dist = resolve(tool, dir, env).await?;
+    let Some(dist) = resolve(tool, dir, env, stop).await? else {
+        return Ok(false);
+    };
+
     let _ = DIST.set(dist);
-    Ok(())
+    Ok(true)
 }
 
 /// The tool that builds a frontend and the directory it runs in, if it has one
@@ -210,7 +222,12 @@ fn declares_workspace(line: &str) -> bool {
     rest.is_some_and(|rest| rest.trim_start().starts_with([']', '.']))
 }
 
-async fn resolve(tool: &str, dir: &Path, env: &[(OsString, OsString)]) -> Result<PathBuf> {
+async fn resolve(
+    tool: &str,
+    dir: &Path,
+    env: &[(OsString, OsString)],
+    stop: impl Future<Output = ()>,
+) -> Result<Option<PathBuf>> {
     if let Some(given) = std::env::var_os("E2E_DIST") {
         let given = PathBuf::from(given);
 
@@ -222,7 +239,7 @@ async fn resolve(tool: &str, dir: &Path, env: &[(OsString, OsString)]) -> Result
         }
 
         println!("serving the frontend from {}", given.display());
-        return absolute(&given);
+        return absolute(&given).map(Some);
     }
 
     let root = workspace_root()?.join(dir);
@@ -231,16 +248,130 @@ async fn resolve(tool: &str, dir: &Path, env: &[(OsString, OsString)]) -> Result
 
     println!("building the frontend into {}", dist.display());
 
-    let status = build_command(tool, &root, &dist, env)
-        .status()
-        .await
+    let mut process = Process::spawn(&mut build_command(tool, &root, &dist, env))
         .with_context(|| format!("running `{tool} build`, is {tool} installed?"))?;
+
+    let status = run(&mut process, stop)
+        .await
+        .with_context(|| format!("running `{tool} build`"))?;
+
+    let Some(status) = status else {
+        return Ok(None);
+    };
 
     if !status.success() {
         bail!("`{tool} build` failed: {status}");
     }
 
-    Ok(dist)
+    Ok(Some(dist))
+}
+
+/// A build tool that is running; [`Process`] in a real run, and a stand-in in
+/// the tests.
+trait Tool {
+    async fn wait(&mut self) -> Result<ExitStatus>;
+
+    /// End it and everything it started, returning once they have ended.
+    async fn stop(&mut self) -> Result<()>;
+}
+
+/// How `tool` ended, or `None` where `stop` resolved first and it was stopped.
+///
+/// A stopped tool has ended by the time this returns: the run lock is given up
+/// soon after, and the next run writes to the same directory.
+async fn run(tool: &mut impl Tool, stop: impl Future<Output = ()>) -> Result<Option<ExitStatus>> {
+    tokio::select! {
+        biased;
+        status = tool.wait() => return status.map(Some),
+        () = stop => {}
+    }
+
+    tool.stop().await?;
+    Ok(None)
+}
+
+/// A build tool in a process group of its own on Unix, so that the compiler it
+/// runs can be stopped with it. Elsewhere only the tool itself is stopped.
+struct Process {
+    child: tokio::process::Child,
+    #[cfg(unix)]
+    group: Option<i32>,
+}
+
+impl Process {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        // Out of the terminal's own group, reading from it would suspend the
+        // tool.
+        command.stdin(Stdio::null()).kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command.spawn()?;
+
+        Ok(Self {
+            #[cfg(unix)]
+            group: child.id().and_then(|pid| i32::try_from(pid).ok()),
+            child,
+        })
+    }
+}
+
+impl Tool for Process {
+    async fn wait(&mut self) -> Result<ExitStatus> {
+        Ok(self.child.wait().await?)
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        // The tool has not been reaped yet, so the group is still its own.
+        #[cfg(unix)]
+        let group = self.group.take();
+        #[cfg(unix)]
+        let killed = group.map_or(Ok(()), |group| signal_group(group, libc::SIGKILL));
+
+        self.child.start_kill().context("stopping the build tool")?;
+        self.child.wait().await.context("reaping the build tool")?;
+
+        #[cfg(unix)]
+        {
+            killed.context("stopping what the build tool started")?;
+
+            if let Some(group) = group {
+                group_ended(group).await;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn signal_group(group: i32, signal: i32) -> std::io::Result<()> {
+    // SAFETY: kill touches no memory of ours, and `group` is the positive id of
+    // a child started with process_group(0).
+    if unsafe { libc::kill(-group, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Wait for the last process of a killed `group` to go. They are not children
+/// of this process, so they can only be asked after. The wait is limited because
+/// one that has ended stays in the group until it is reaped, which in a
+/// container without an init may never happen.
+#[cfg(unix)]
+async fn group_ended(group: i32) {
+    const POLL: Duration = Duration::from_millis(10);
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    let ended = async {
+        while signal_group(group, 0).is_ok() {
+            tokio::time::sleep(POLL).await;
+        }
+    };
+
+    if tokio::time::timeout(LIMIT, ended).await.is_err() {
+        tracing::warn!("processes of the stopped frontend build are still there");
+    }
 }
 
 fn build_command(tool: &str, root: &Path, dist: &Path, env: &[(OsString, OsString)]) -> Command {
@@ -263,10 +394,15 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::process::ExitStatus;
+    use std::time::Duration;
+
+    use anyhow::Result;
+    use tokio::time::{Instant, sleep};
 
     use super::{
-        build_command, builder, built_in, choose_target, declares_workspace, is_root, package,
-        profile_dir, search, target_dir,
+        Tool, build_command, builder, built_in, choose_target, declares_workspace, is_root,
+        package, profile_dir, run, search, target_dir,
     };
     use crate::{Config, Frontend};
 
@@ -522,6 +658,48 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A tool that builds for `builds`, and takes `stops` to end once stopped.
+    struct Stand {
+        builds: Duration,
+        stops: Duration,
+        stopped: bool,
+    }
+
+    impl Tool for Stand {
+        async fn wait(&mut self) -> Result<ExitStatus> {
+            sleep(self.builds).await;
+            Ok(ExitStatus::default())
+        }
+
+        async fn stop(&mut self) -> Result<()> {
+            sleep(self.stops).await;
+            self.stopped = true;
+            Ok(())
+        }
+    }
+
+    /// **A stop returns only once the build tool has ended**, since the run
+    /// lock is given up after it; a build that finishes first is not stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_build_has_ended_before_the_run_goes_on() {
+        let second = Duration::from_secs(1);
+
+        for (builds, took, finished) in [(60, 13, false), (5, 5, true)] {
+            let began = Instant::now();
+            let mut tool = Stand {
+                builds: builds * second,
+                stops: 3 * second,
+                stopped: false,
+            };
+
+            let status = run(&mut tool, sleep(10 * second)).await.unwrap();
+
+            assert_eq!(status.is_some(), finished);
+            assert_eq!(tool.stopped, !finished);
+            assert_eq!(began.elapsed().as_secs(), took);
+        }
     }
 
     #[test]
