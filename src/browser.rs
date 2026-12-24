@@ -308,7 +308,7 @@ fn remove(entry: &std::fs::DirEntry) -> std::io::Result<()> {
 }
 
 /// The result of removing something, which may be gone already.
-fn gone(removed: std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn gone(removed: std::io::Result<()>) -> std::io::Result<()> {
     match removed {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         removed => removed,

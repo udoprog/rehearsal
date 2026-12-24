@@ -8,9 +8,12 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use tempfile::TempDir;
 use thirtyfour::common::capabilities::firefox::FirefoxPreferences;
 use thirtyfour::prelude::*;
 use tokio::time::{Instant, timeout};
+
+use crate::browser::gone;
 
 /// The Firefox processes a test has no use for, each turned off by its
 /// preference; with `dom.ipc.processCount` at 1 alongside, a headless
@@ -28,6 +31,110 @@ const FIREFOX_PROCESSES_OFF: [&str; 4] = [
 pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often removing a stopped driver's temporary directory is tried, and how
+/// long apart. Killed processes may write to it for a moment longer.
+const REMOVE_TRIES: usize = 20;
+const REMOVE_PAUSE: Duration = Duration::from_millis(50);
+
+/// What the name of a driver's temporary directory starts with, and how many
+/// random characters follow. It is kept short because Chrome puts a socket in a
+/// directory of its own below it: macOS limits the socket's path to 103 bytes,
+/// of which the user's temporary directory there already takes 49 and Chrome's
+/// own part 40.
+const DIRECTORY_PREFIX: &str = "yew-e2e.";
+const DIRECTORY_RANDOM: usize = 4;
+
+/// The variables which say where temporary files go.
+#[cfg(not(windows))]
+const DIRECTORY_VARIABLES: &[&str] = &["TMPDIR"];
+#[cfg(windows)]
+const DIRECTORY_VARIABLES: &[&str] = &["TMP", "TEMP"];
+
+/// A process that can be killed along with what it started.
+trait Process {
+    /// Kill it, without waiting for it to end.
+    fn stop(&mut self) -> Result<()>;
+
+    /// Kill it and wait for it to end.
+    async fn reap(&mut self) -> Result<()>;
+}
+
+/// A process and the temporary directory it was given, which is removed once
+/// the process has been stopped, however that comes about. A driver that is
+/// killed does not delete its browser's profile, which can be hundreds of
+/// megabytes.
+struct Housed<P: Process> {
+    process: P,
+    /// `None` once removed, or given up on.
+    directory: Option<TempDir>,
+}
+
+impl<P: Process> Housed<P> {
+    fn new(process: P, directory: TempDir) -> Self {
+        Self {
+            process,
+            directory: Some(directory),
+        }
+    }
+
+    async fn terminate(&mut self) -> Result<()> {
+        let reaped = self.process.reap().await;
+
+        // The directory stays in place until it is gone, so that `Drop` takes
+        // over if this is cancelled.
+        if let Some(directory) = &self.directory {
+            let mut tries = 1;
+
+            while let Err(error) = gone(tokio::fs::remove_dir_all(directory.path()).await) {
+                if tries >= REMOVE_TRIES {
+                    not_removed(directory.path(), &error);
+                    break;
+                }
+
+                tries += 1;
+                tokio::time::sleep(REMOVE_PAUSE).await;
+            }
+        }
+
+        self.directory = None;
+        reaped
+    }
+}
+
+impl<P: Process> Drop for Housed<P> {
+    fn drop(&mut self) {
+        let Some(directory) = self.directory.take() else {
+            return;
+        };
+
+        if let Err(error) = self.process.stop() {
+            tracing::warn!(%error, "stopping a dropped test driver");
+        }
+
+        // This blocks, since the runner may exit before a task or a thread
+        // would have got to it.
+        let mut tries = 1;
+
+        while let Err(error) = gone(std::fs::remove_dir_all(directory.path())) {
+            if tries >= REMOVE_TRIES {
+                not_removed(directory.path(), &error);
+                break;
+            }
+
+            tries += 1;
+            std::thread::sleep(REMOVE_PAUSE);
+        }
+    }
+}
+
+fn not_removed(path: &Path, error: &std::io::Error) {
+    tracing::warn!(
+        %error,
+        path = %path.display(),
+        "the temporary directory of a stopped test driver could not be removed"
+    );
+}
 
 /// Cancellation must not leave a browser behind. On Unix the driver starts a
 /// new process group, so the kill reaches only descendants of this test's
@@ -53,7 +160,9 @@ impl OwnedProcess {
             child,
         })
     }
+}
 
+impl Process for OwnedProcess {
     fn stop(&mut self) -> Result<()> {
         #[cfg(unix)]
         if let Some(group) = self.group.take() {
@@ -422,7 +531,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
 /// A running WebDriver server, and the address it answers on.
 pub(crate) struct Driver {
     engine: Engine,
-    process: OwnedProcess,
+    housed: Housed<OwnedProcess>,
     stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
     stderr: tokio::io::BufReader<tokio::process::ChildStderr>,
     stdout_line: Vec<u8>,
@@ -493,12 +602,22 @@ impl Driver {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
-        let mut process = OwnedProcess::spawn(command).context("spawning the test driver")?;
-        let stdout = BufReader::new(process.child.stdout.take().context("missing stdout")?);
-        let stderr = BufReader::new(process.child.stderr.take().context("missing stderr")?);
+        let directory = tempfile::Builder::new()
+            .prefix(DIRECTORY_PREFIX)
+            .rand_bytes(DIRECTORY_RANDOM)
+            .tempdir()
+            .context("creating the test driver's temporary directory")?;
+        for name in DIRECTORY_VARIABLES {
+            command.env(name, directory.path());
+        }
+        let process = OwnedProcess::spawn(command).context("spawning the test driver")?;
+        let mut housed = Housed::new(process, directory);
+        let child = &mut housed.process.child;
+        let stdout = BufReader::new(child.stdout.take().context("missing stdout")?);
+        let stderr = BufReader::new(child.stderr.take().context("missing stderr")?);
         let mut driver = Self {
             engine,
-            process,
+            housed,
             stdout,
             stderr,
             stdout_line: Vec::new(),
@@ -608,17 +727,17 @@ impl Driver {
 
     /// The signal the driver process was killed by, once it has been.
     pub(crate) fn killed_by(&self) -> Option<i32> {
-        self.process.killed_by()
+        self.housed.process.killed_by()
     }
 
     /// Whether the driver process is known to have ended. Where that cannot be
     /// asked without reaping it, both its pipes being closed says so.
     pub(crate) fn ended(&self) -> bool {
-        self.process.ended() || !(self.stdout_open || self.stderr_open)
+        self.housed.process.ended() || !(self.stdout_open || self.stderr_open)
     }
 
     pub(crate) async fn terminate(&mut self) -> Result<()> {
-        self.process.reap().await
+        self.housed.terminate().await
     }
 }
 
@@ -927,6 +1046,116 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+mod directory_tests {
+    use std::fs::{Permissions, create_dir, set_permissions, write};
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// What a [`Stand`] does when it is reaped.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reap {
+        Ends,
+        Fails,
+        Hangs,
+    }
+
+    /// A process in memory, whose profile cannot be removed until `lingers`
+    /// after it was killed.
+    struct Stand {
+        profile: PathBuf,
+        reap: Reap,
+        lingers: Duration,
+    }
+
+    impl Process for Stand {
+        fn stop(&mut self) -> Result<()> {
+            assert!(self.profile.is_dir(), "removed before the kill");
+            let profile = self.profile.clone();
+            let lingers = self.lingers;
+            std::thread::spawn(move || {
+                std::thread::sleep(lingers);
+                let _ = set_permissions(profile, Permissions::from_mode(0o700));
+            });
+            Ok(())
+        }
+
+        async fn reap(&mut self) -> Result<()> {
+            self.stop()?;
+            match self.reap {
+                Reap::Ends => Ok(()),
+                Reap::Fails => bail!("could not be reaped"),
+                Reap::Hangs => std::future::pending().await,
+            }
+        }
+    }
+
+    fn housed(reap: Reap, lingers: Duration) -> (Housed<Stand>, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_owned();
+        let profile = path.join("profile");
+        create_dir(&profile).unwrap();
+        write(profile.join("prefs.js"), b"").unwrap();
+        set_permissions(&profile, Permissions::from_mode(0o000)).unwrap();
+        let process = Stand {
+            profile,
+            reap,
+            lingers,
+        };
+        (Housed::new(process, directory), path)
+    }
+
+    const MOMENT: Duration = Duration::from_millis(100);
+
+    #[tokio::test]
+    async fn a_terminated_process_leaves_no_directory() {
+        let (mut housed, path) = housed(Reap::Ends, MOMENT);
+        housed.terminate().await.unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_process_that_cannot_be_reaped_says_so_and_leaves_no_directory() {
+        let (mut housed, path) = housed(Reap::Fails, MOMENT);
+        let error = housed.terminate().await.unwrap_err();
+        assert!(error.to_string().contains("could not be reaped"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_dropped_process_leaves_no_directory() {
+        let (housed, path) = housed(Reap::Ends, MOMENT);
+        drop(housed);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_termination_leaves_no_directory() {
+        let (mut housed, path) = housed(Reap::Hangs, MOMENT);
+        timeout(Duration::from_millis(10), housed.terminate())
+            .await
+            .unwrap_err();
+        assert!(path.exists(), "removed before the process was reaped");
+        drop(housed);
+        assert!(!path.exists());
+    }
+
+    /// Not being able to remove the directory is a warning, not a failure of
+    /// the test the browser was running.
+    #[tokio::test]
+    async fn a_directory_that_stays_locked_is_given_up_on() {
+        let (mut housed, path) = housed(Reap::Ends, Duration::from_secs(3));
+        timeout(Duration::from_secs(30), housed.terminate())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(housed.directory.is_none());
+        let _ = set_permissions(path.join("profile"), Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+#[cfg(all(test, unix))]
 pub(crate) mod lifecycle_tests {
     use super::*;
     use tokio::process::Command;
@@ -989,7 +1218,7 @@ pub(crate) mod lifecycle_tests {
         )
         .await
         .unwrap();
-        let pid = driver.process.child.id().unwrap() as i32;
+        let pid = driver.housed.process.child.id().unwrap() as i32;
         (driver, pid)
     }
 
