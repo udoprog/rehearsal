@@ -145,7 +145,7 @@
 //! | `--list` | List the selected tests and run nothing. |
 //! | `--allow-empty` | A run that selects nothing passes rather than fails. |
 //! | `--include-ignored` | Run the tests declared `#[ignore]` as well as the rest. |
-//! | `--last-session`, `--session NAME` | Run only what did not pass in that session. |
+//! | `--last-session`, `--session NAME` | Run only what did not pass in that session, tests declared `#[ignore]` included. Passes when nothing is left. |
 //! | `--timeout SECONDS` | How long one test may run. Defaults to [`Config::timeout`], else 30; 0 waits for ever. |
 //! | `--timings` | Under each test, how long each phase took (browser open, fixture start, recycle and quit, tab reset, [`Fixture::prepare`], navigation, the test itself) and its slowest waits. |
 //! | `--grace SECONDS` | How long a running test is given to finish after Ctrl-C or SIGTERM. Defaults to 30. |

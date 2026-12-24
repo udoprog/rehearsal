@@ -247,6 +247,12 @@ impl<F: Fixture> Suite<F> {
             (false, None) => None,
         };
 
+        self.run_picked(options, picked)
+    }
+
+    /// Run what `options` select, out of what did not pass in `picked` where
+    /// the run picks up a session.
+    fn run_picked(self, options: Options, picked: Option<sessions::Session>) -> Result<bool> {
         let mut chosen = self
             .tests
             .into_iter()
@@ -256,6 +262,7 @@ impl<F: Fixture> Suite<F> {
         // A listing is somebody else's input, so under --list the commentary
         // goes to stderr and stdout stays nothing but the names.
         let mut prose = commentary(options.list);
+        let mut finished = false;
 
         if let Some(session) = &picked {
             let left = session.unfinished();
@@ -292,7 +299,9 @@ impl<F: Fixture> Suite<F> {
                 _ = writeln!(prose);
             }
 
-            if chosen.is_empty() {
+            finished = left.is_empty();
+
+            if finished {
                 _ = writeln!(prose, "nothing left to run in {}", session.name);
             }
         }
@@ -314,18 +323,19 @@ impl<F: Fixture> Suite<F> {
 
         if chosen.is_empty() {
             anyhow::ensure!(
-                options.allow_empty,
+                options.allow_empty || finished,
                 "no tests selected by the filter — this is not a pass; the executable may be stale"
             );
             return Ok(true);
         }
 
-        let include_ignored = switch_from(
-            options.include_ignored,
+        let include = include_ignored(
+            &options,
             std::env::var_os("E2E_INCLUDE_IGNORED").as_deref(),
+            picked.is_some(),
         );
 
-        let (chosen, ignored) = split_ignored(chosen, include_ignored);
+        let (chosen, ignored) = split_ignored(chosen, include);
 
         // Everything selected being ignored is a run that passes, as it is
         // under libtest, and one that needs no browser.
@@ -395,6 +405,13 @@ impl<F: Fixture> Suite<F> {
             drive(chosen, ignored, &options, timeout).await
         })
     }
+}
+
+/// Whether the ignored tests that were chosen run too. A session only holds
+/// tests its run was asked to run, so one `picked_up` from it runs whether or
+/// not it is declared ignored: leaving it out would pass over its failure.
+fn include_ignored(options: &Options, env: Option<&std::ffi::OsStr>, picked_up: bool) -> bool {
+    picked_up || switch_from(options.include_ignored, env)
 }
 
 /// Split what was chosen into what runs and what is left out as ignored, in
@@ -2045,11 +2062,13 @@ struct Options {
     #[arg(long)]
     allow_empty: bool,
 
-    /// Run only what did not pass in the most recent session.
+    /// Run only what did not pass in the most recent session, tests declared
+    /// ignored included. Passes when nothing is left.
     #[arg(long, conflicts_with = "session")]
     last_session: bool,
 
-    /// Run only what did not pass in this session.
+    /// Run only what did not pass in this session, tests declared ignored
+    /// included. Passes when nothing is left.
     #[arg(long, value_name = "NAME")]
     session: Option<String>,
 
@@ -2149,7 +2168,7 @@ mod selection_tests {
     }
 
     fn never<'a>(_: &'a mut crate::TestDriver, _: &'a mut Nothing) -> TestFuture<'a> {
-        Box::pin(async { panic!("an ignored test must not run") })
+        Box::pin(async { panic!("selection checks must not run a browser test") })
     }
 
     /// **An ignored test is listed and selected but left out of the run**,
@@ -2195,6 +2214,53 @@ mod selection_tests {
         let (run, ignored) = split_ignored(suite().tests, true);
         assert_eq!(run.len(), 3);
         assert!(ignored.is_empty());
+    }
+
+    /// **A failed test declared ignored is picked up from its session**, which
+    /// only a run asked to include it can have written.
+    #[test]
+    fn an_ignored_test_picked_up_from_a_session_runs() {
+        let options = Options::parse_from(["e2e", "--last-session"]);
+        assert!(include_ignored(&options, None, true));
+        assert!(!include_ignored(&options, None, false));
+
+        let mut suite = Suite::<Nothing>::new();
+        suite.add_ignored("module::quiet", never, (), None);
+
+        let (run, ignored) = split_ignored(suite.tests, include_ignored(&options, None, true));
+        assert_eq!(run.len(), 1);
+        assert!(ignored.is_empty());
+    }
+
+    /// **A session with nothing unfinished passes**, whatever the filters; one
+    /// whose unfinished tests are not selected, or not in this executable, is
+    /// still an error.
+    #[test]
+    fn only_a_finished_session_may_leave_nothing_to_run() {
+        let run = |args: &[&str], unfinished: Option<&str>| {
+            let names = ["module::present"].into_iter().chain(unfinished);
+            let mut session = sessions::Session::new(names.map(String::from));
+            session.record("module::present", Outcome::Passed, None, None);
+
+            let mut suite = Suite::<Nothing>::new();
+            suite.add("module::present", never, ());
+            suite.add("module::other", never, ());
+            suite.run_picked(Options::parse_from(args), Some(session))
+        };
+
+        assert!(run(&["e2e", "--last-session"], None).unwrap());
+        assert!(run(&["e2e", "--last-session", "missing"], None).unwrap());
+
+        for (args, unfinished) in [
+            (vec!["e2e", "--last-session"], "module::gone"),
+            (vec!["e2e", "--last-session", "present"], "module::other"),
+        ] {
+            let error = run(&args, Some(unfinished)).unwrap_err();
+            assert!(
+                error.to_string().contains("no tests selected"),
+                "{args:?}: {error}"
+            );
+        }
     }
 
     /// The macro takes `#[ignore]` and `#[ignore = ".."]` before a test, with
