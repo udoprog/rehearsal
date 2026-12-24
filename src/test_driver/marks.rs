@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 
+use crate::finding::poll;
 use crate::{IntoBy, TestDriver, TestElement};
 
 /// The `window` property [`TestDriver::mark_page`] sets and
@@ -57,44 +58,67 @@ impl TestDriver {
     /// does not. The mark is a property of the node, not an attribute, so the
     /// page cannot see it in its markup. Marking again adds to what is
     /// already marked.
+    ///
+    /// Where the page redraws between finding the elements and marking them,
+    /// they are found again, until the wait timeout passes.
     pub async fn mark(&self, by: impl IntoBy) -> Result<usize> {
         let by = by.into_by();
         tracing::trace!(?by, "Marking elements");
 
-        let elements = self.find_all(by).await?;
+        poll(
+            self.wait_timeout,
+            || format!("Timed out after {:?} marking {by}", self.wait_timeout),
+            async || {
+                let elements = self.find_all(by.clone()).await?;
 
-        self.inner
-            .execute(
-                "for (const el of arguments[0]) el[arguments[1]] = true;",
-                vec![elements_json(&elements)?, serde_json::json!(ELEMENT_MARK)],
-            )
-            .await?;
+                self.inner
+                    .execute(
+                        "for (const el of arguments[0]) el[arguments[1]] = true;",
+                        vec![elements_json(&elements)?, serde_json::json!(ELEMENT_MARK)],
+                    )
+                    .await?;
 
-        Ok(elements.len())
+                Ok(Some(elements.len()))
+            },
+        )
+        .await
     }
 
     /// **How many of the elements `by` matches right now carry the mark
     /// [`Self::mark`] left**: those it marked that a render kept. An element
-    /// that went away, or was replaced by a new one, is not counted.
+    /// that went away, or was replaced by a new one, is not counted. Found
+    /// again as [`Self::mark`] does where the page redraws meanwhile.
     pub async fn kept_marked(&self, by: impl IntoBy) -> Result<usize> {
         let by = by.into_by();
         tracing::trace!(?by, "Counting marked elements kept");
 
-        let elements = self.find_all(by).await?;
+        poll(
+            self.wait_timeout,
+            || {
+                format!(
+                    "Timed out after {:?} counting the marked of {by}",
+                    self.wait_timeout
+                )
+            },
+            async || {
+                let elements = self.find_all(by.clone()).await?;
 
-        let kept = self
-            .inner
-            .execute(
-                "return arguments[0].filter(el => el[arguments[1]] === true).length;",
-                vec![elements_json(&elements)?, serde_json::json!(ELEMENT_MARK)],
-            )
-            .await?;
+                let kept = self
+                    .inner
+                    .execute(
+                        "return arguments[0].filter(el => el[arguments[1]] === true).length;",
+                        vec![elements_json(&elements)?, serde_json::json!(ELEMENT_MARK)],
+                    )
+                    .await?;
 
-        let kept = kept
-            .json()
-            .as_u64()
-            .context("how many marked elements were kept")?;
-        Ok(usize::try_from(kept)?)
+                let kept = kept
+                    .json()
+                    .as_u64()
+                    .context("how many marked elements were kept")?;
+                Ok(Some(usize::try_from(kept)?))
+            },
+        )
+        .await
     }
 }
 

@@ -150,6 +150,32 @@ pub async fn in_second_tab_runs_beside_the_first(
     driver.wait_texts("[data-test=bumps]", ["1"]).await
 }
 
+pub async fn in_second_tab_gives_the_window_its_size_back(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+    driver.set_window_size(800, 700).await?;
+
+    let driver = &*driver;
+    let size = "return [window.outerWidth, window.outerHeight]";
+    let before = eval(driver, size).await?;
+
+    driver
+        .in_second_tab(async || {
+            let there = eval(driver, size).await?;
+            ensure!(there != before, "the second tab was not sized: {there}");
+            Ok(())
+        })
+        .await?;
+
+    driver
+        .wait_until("the window to be the size it was", async || {
+            Ok(eval(driver, size).await? == before)
+        })
+        .await
+}
+
 pub async fn in_second_window_runs_beside_the_first(
     driver: &mut TestDriver,
     pages: &mut Pages,

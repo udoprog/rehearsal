@@ -10,6 +10,7 @@ pub const PAGE: Page = Page {
 <ul data-test="items"><li>one</li><li>two</li><li>three</li></ul>
 <button data-test="retext">Retext</button>
 <button data-test="replace">Replace</button>
+<button data-test="churn">Churn</button>
 <button data-test="route">Route</button>
 "##,
     script: r##"
@@ -24,6 +25,13 @@ document.querySelector("[data-test=replace]").addEventListener("click", () => {
     copy.textContent = last.textContent;
     last.replaceWith(copy);
     record("replaced");
+});
+document.querySelector("[data-test=churn]").addEventListener("click", () => {
+    const until = performance.now() + 500;
+    const timer = setInterval(() => {
+        for (const item of Array.from(items.children)) item.replaceWith(item.cloneNode(true));
+        if (performance.now() >= until) clearInterval(timer);
+    }, 1);
 });
 document.querySelector("[data-test=route]").addEventListener("click", () => {
     history.pushState(null, "", "/marks?routed=1");
@@ -83,6 +91,24 @@ pub async fn kept_marked_counts_elements_a_render_kept(
     ensure!(!html.contains("e2e"), "the markup shows the mark: {html}");
 
     ensure!(driver.mark("[data-test=nothing]").await? == 0);
+    Ok(())
+}
+
+/// Elements replaced again and again go stale between being found and being
+/// handed to the page.
+pub async fn mark_and_kept_marked_look_again_after_a_stale_element(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.press_nth("[data-test=churn]", 0).await?;
+    let marked = driver.mark("[data-test=items] li").await?;
+    ensure!(marked == 3, "marked {marked}");
+
+    driver.press_nth("[data-test=churn]", 0).await?;
+    let kept = driver.kept_marked("[data-test=items] li").await?;
+    ensure!(kept <= 3, "kept {kept}");
     Ok(())
 }
 

@@ -16,10 +16,11 @@ pub const PAGE: Page = Page {
 <button data-test="copy">Copy</button>
 <button data-test="send">Send</button>
 <button data-test="mutate">Mutate</button>
+<button data-test="recolour">Recolour</button>
 <button data-test="redraw">Redraw</button>
 <button data-test="remove">Remove</button>
 <button data-test="declare">Declare</button>
-<div data-test="watched"><span class="leaf">leaf</span><canvas width="10" height="10"></canvas></div>
+<div data-test="watched"><span class="leaf">leaf</span><svg class="drawn"></svg><canvas width="10" height="10"></canvas></div>
 "##,
     script: r##"
 const on = (test, run) => document.querySelector(`[data-test=${test}]`).addEventListener("click", run);
@@ -34,6 +35,7 @@ on("mutate", () => {
     watched.dataset.state = "on";
     watched.append(document.createElement("i"));
 });
+on("recolour", () => watched.querySelector("svg").setAttribute("fill", "red"));
 on("redraw", () => watched.querySelector("canvas").getContext("2d").clearRect(0, 0, 10, 10));
 on("remove", () => watched.remove());
 on("declare", () => {
@@ -230,6 +232,14 @@ pub async fn watch_mutations_counts_changes(
     let seen = mutations_reach(driver, 2).await?;
     ensure!(
         seen == ["attributes:data-state:DIV", "childList::DIV"],
+        "saw {seen:?}"
+    );
+
+    driver.press_nth("[data-test=recolour]", 0).await?;
+    let seen = mutations_reach(driver, 3).await?;
+    ensure!(
+        seen.last()
+            .is_some_and(|kind| kind == "attributes:fill:drawn"),
         "saw {seen:?}"
     );
 

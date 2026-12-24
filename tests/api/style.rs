@@ -18,6 +18,7 @@ pub const PAGE: Page = Page {
 [data-test=fits] { width: 400px; }
 .tiny, .mark { font-size: 8px; }
 .loud { font-weight: 700; }
+svg.chart { width: 50px; height: 20px; }
 </style>
 <p data-test="quote">q</p>
 <div data-test="anim"></div>
@@ -25,6 +26,7 @@ pub const PAGE: Page = Page {
 <div data-test="clipbox"><div data-test="clip">a line of text that is far too long for its box</div></div>
 <div data-test="fits">fits</div>
 <div data-test="texts"><span class="tiny">tiny words</span> <span>normal words</span> <span class="mark">3</span> <span class="tiny" style="visibility: hidden">unseen</span></div>
+<div data-test="drawing"><svg class="chart wide"><text class="tiny label" y="10">drawn</text></svg></div>
 "##,
     script: "",
 };
@@ -82,7 +84,7 @@ pub async fn animation_time_pauses_an_animation(
     Ok(())
 }
 
-pub async fn animation_time_refuses_a_missing_animation(
+pub async fn animation_time_refuses_a_missing_animation_and_an_unfinite_time(
     driver: &mut TestDriver,
     pages: &mut Pages,
 ) -> Result<()> {
@@ -96,6 +98,15 @@ pub async fn animation_time_refuses_a_missing_animation(
 
     ensure!(
         format!("{error:#}").contains("Missing animation: shrink"),
+        "the refusal said {error:#}"
+    );
+
+    let Err(error) = driver.animation_time(&anim, "grow", f64::NAN).await else {
+        bail!("an animation was paused at no time at all");
+    };
+
+    ensure!(
+        format!("{error:#}").contains("must be finite"),
         "the refusal said {error:#}"
     );
     Ok(())
@@ -257,6 +268,21 @@ pub async fn small_text_finds_small_text(driver: &mut TestDriver, pages: &mut Pa
     );
 
     ensure!(driver.small_text(&texts, 6.0, ".mark").await?.is_empty());
+    Ok(())
+}
+
+pub async fn small_text_names_the_classes_of_svg(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let drawing = driver.find_one_by("[data-test=drawing]").await?;
+    let found = driver.small_text(&drawing, 10.0, ".mark").await?;
+    ensure!(
+        found == [r#"text.tiny.label at 8px: "drawn""#],
+        "found {found:?}"
+    );
     Ok(())
 }
 

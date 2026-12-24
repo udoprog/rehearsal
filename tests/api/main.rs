@@ -408,6 +408,7 @@ mod suite {
             reopen_with_keeps_the_watch,
             reload_leaves_an_unwatched_test_unwatched,
             in_second_tab_runs_beside_the_first,
+            in_second_tab_gives_the_window_its_size_back,
             in_second_window_runs_beside_the_first,
             in_second_tab_fails_on_what_the_page_threw,
             in_second_tab_leaves_an_unwatched_test_unwatched,
@@ -433,6 +434,7 @@ mod suite {
         marks::{
             page_kept_tells_client_side_navigation_from_reload,
             kept_marked_counts_elements_a_render_kept,
+            mark_and_kept_marked_look_again_after_a_stale_element,
             mark_takes_any_by,
         },
         storage::{
@@ -460,19 +462,21 @@ mod suite {
             set_style_and_set_class_take_values_as_given,
             computed_reads_a_pseudo_element,
             animation_time_pauses_an_animation,
-            animation_time_refuses_a_missing_animation,
+            animation_time_refuses_a_missing_animation_and_an_unfinite_time,
             reduced_motion_reads_the_media_query,
             painted_color_alpha_and_color_shift_measure_colour,
             overflowing_finds_clipped_boxes,
             page_overflow_measures_the_page_sideways,
             clipped_sees_text_cut_off,
             small_text_finds_small_text,
+            small_text_names_the_classes_of_svg,
             small_text_takes_marks_as_given_and_refuses_an_unfinite_floor,
         },
         canvas::{
             canvas_size_reads_the_three_sizes,
             canvas_columns_scans_what_is_drawn,
             drawn_inside_sees_what_stands_over_a_point,
+            drawn_inside_refuses_an_unfinite_point,
         },
         capture::{
             screenshot_png_is_a_png,

@@ -59,6 +59,12 @@ pub async fn canvas_columns_scans_what_is_drawn(
             ],
         "scanned {columns:?}"
     );
+
+    // Never more than asked for, where the width is no multiple of it.
+    for (asked, expected) in [(150, 100), (3, 3), (200, 200), (1000, 200)] {
+        let scanned = driver.canvas_columns(&canvas, asked).await?.len();
+        ensure!(scanned == expected, "asked for {asked}, got {scanned}");
+    }
     Ok(())
 }
 
@@ -88,5 +94,23 @@ pub async fn drawn_inside_sees_what_stands_over_a_point(
             .await?,
         "a host that is not there has something drawn in it"
     );
+    Ok(())
+}
+
+pub async fn drawn_inside_refuses_an_unfinite_point(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    for (x, y) in [(f64::NAN, 380.0), (30.0, f64::INFINITY)] {
+        let Err(error) = driver.drawn_inside("[data-test=host]", x, y).await else {
+            bail!("a point at {x}, {y} was accepted");
+        };
+        ensure!(
+            format!("{error:#}").contains("must be finite"),
+            "the refusal said {error:#}"
+        );
+    }
     Ok(())
 }

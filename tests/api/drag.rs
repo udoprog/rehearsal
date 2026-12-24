@@ -131,7 +131,14 @@ pub async fn external_files_drop_onto_a_target(
         !driver.drag_external_files(&files, &card, "drop").await?,
         "the card, which takes no drop, took one"
     );
-    Ok(())
+
+    // A second load is a list of its own.
+    let files = driver.external_files(&a.display().to_string()).await?;
+    ensure!(
+        driver.drag_external_files(&files, &bin, "drop").await?,
+        "the bin did not take the second files dropped on it"
+    );
+    logged(driver, "drop bin a.txt:4").await
 }
 
 pub async fn native_drag_over_carries_with_the_pointer(

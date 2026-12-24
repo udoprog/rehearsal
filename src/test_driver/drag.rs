@@ -47,8 +47,13 @@ impl TestDriver {
 
     /// Load real local files into a browser FileList without starting an import.
     pub async fn external_files(&self, paths: &str) -> Result<TestElement> {
-        self.inner.execute("const input = document.createElement('input'); input.type = 'file'; input.multiple = true; input.hidden = true; input.dataset.test = 'external-files'; document.body.appendChild(input);", Vec::new()).await?;
-        let input = self.find_one_by("[data-test='external-files']").await?;
+        let input = self.inner.execute("const input = document.createElement('input'); input.type = 'file'; input.multiple = true; input.hidden = true; input.dataset.test = 'external-files'; document.body.appendChild(input); return input;", Vec::new()).await?;
+        let input = TestElement {
+            inner: input.element()?,
+            wait_timeout: self.wait_timeout,
+            waiting: self.waiting.clone(),
+            holding: self.holding.clone(),
+        };
         input.send_keys(paths).await?;
         Ok(input)
     }

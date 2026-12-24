@@ -188,7 +188,10 @@ impl TestDriver {
                  const watch = { count: 0, kinds: [] }; \
                  watch.observer = new MutationObserver(records => { \
                    watch.count += records.length; \
-                   for (const r of records) watch.kinds.push(r.type + ':' + (r.attributeName || '') + ':' + (r.target.className || r.target.nodeName)); \
+                   for (const r of records) { \
+                     const classes = r.target.getAttribute && r.target.getAttribute('class'); \
+                     watch.kinds.push(r.type + ':' + (r.attributeName || '') + ':' + (classes || r.target.nodeName)); \
+                   } \
                  }); \
                  watch.observer.observe(arguments[0], \
                    { subtree: true, childList: true, attributes: true, characterData: true }); \

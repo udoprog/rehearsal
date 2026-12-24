@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 
+use super::finite;
 use crate::{TestDriver, TestElement};
 
 /// A canvas's own reported size -- see [`TestDriver::canvas_size`].
@@ -39,7 +40,7 @@ impl TestDriver {
              if (w === 0 || h === 0) return []; \
              const ctx = canvas.getContext('2d'); \
              const data = ctx.getImageData(0, 0, w, h).data; \
-             const step = Math.max(1, Math.floor(w / columns)); \
+             const step = Math.ceil(w / columns); \
              const out = []; \
              for (let x = 0; x < w; x += step) { \
                  let top = -1, bottom = -1; \
@@ -124,6 +125,9 @@ impl TestDriver {
     pub async fn drawn_inside(&self, selector: &str, x: f64, y: f64) -> Result<bool> {
         tracing::trace!(selector, x, y, "Asking what is drawn at a point");
 
+        let x = finite("a point's x", x)?;
+        let y = finite("a point's y", y)?;
+
         let script = "const [selector, x, y] = arguments; \
              const host = document.querySelector(selector); \
              const found = document.elementFromPoint(x, y); \
@@ -138,14 +142,7 @@ impl TestDriver {
 
         let value = self
             .inner
-            .execute(
-                script,
-                vec![
-                    serde_json::json!(selector),
-                    serde_json::json!(x),
-                    serde_json::json!(y),
-                ],
-            )
+            .execute(script, vec![serde_json::json!(selector), x, y])
             .await?;
 
         Ok(value.json().as_bool().unwrap_or_default())

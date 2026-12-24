@@ -170,6 +170,17 @@ fn forced_motion() -> Result<Option<bool>> {
     }
 }
 
+fn scale_preference(value: &str) -> Result<f64> {
+    let scale: f64 = value
+        .parse()
+        .with_context(|| format!("E2E_SCALE must be a number, got {value:?}"))?;
+    ensure!(
+        scale.is_finite() && scale > 0.0,
+        "E2E_SCALE must be positive and finite, got {scale}"
+    );
+    Ok(scale)
+}
+
 /// The device pixel ratio `E2E_SCALE` asks the browser to report, or `None`
 /// where it says nothing and a session runs at the platform's own ratio --
 /// ordinarily 1, so a high-DPI-specific path is never actually exercised
@@ -177,13 +188,7 @@ fn forced_motion() -> Result<Option<bool>> {
 /// Firefox through a preference, Chrome through a launch flag.
 fn forced_scale() -> Result<Option<f64>> {
     match std::env::var("E2E_SCALE") {
-        Ok(value) => {
-            let scale: f64 = value
-                .parse()
-                .with_context(|| format!("E2E_SCALE must be a number, got {value:?}"))?;
-            ensure!(scale > 0.0, "E2E_SCALE must be positive, got {scale}");
-            Ok(Some(scale))
-        }
+        Ok(value) => scale_preference(&value).map(Some),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(error).context("reading E2E_SCALE"),
     }
@@ -700,7 +705,7 @@ fn quoted(said: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Engine, motion_preference, theme_preference};
+    use super::{Engine, motion_preference, scale_preference, theme_preference};
 
     #[test]
     fn theme_preferences_are_explicit() {
@@ -744,6 +749,15 @@ mod tests {
                 .with_preferences(false, None, None, None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn scale_preferences_are_positive_and_finite() {
+        assert_eq!(scale_preference("1.5").unwrap(), 1.5);
+        for invalid in ["", "two", "0", "-1", "inf", "infinity", "1e999", "NaN"] {
+            let error = scale_preference(invalid).unwrap_err();
+            assert!(error.to_string().contains("E2E_SCALE"), "{invalid:?}");
+        }
     }
 
     /// **A forced device pixel ratio reaches both engines**, unlike theme and

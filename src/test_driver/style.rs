@@ -68,7 +68,8 @@ impl TestDriver {
                  const shows = v => v === 'auto' || v === 'scroll' || v === 'hidden' || v === 'clip'; \
                  if ((y > 1 && shows(cs.overflowY)) || (x > 1 && shows(cs.overflowX))) { \
                      const test = el.getAttribute('data-test'); \
-                     out.push(el.localName + (el.className ? '.' + String(el.className).trim().split(/\\s+/).join('.') : '') \
+                     const classes = (el.getAttribute('class') || '').trim(); \
+                     out.push(el.localName + (classes ? '.' + classes.split(/\\s+/).join('.') : '') \
                          + (test ? `[data-test=${test}]` : '') \
                          + ` ${cs.overflowX}/${cs.overflowY} over by ${x}x${y}`); \
                  } \
@@ -137,7 +138,8 @@ impl TestDriver {
                  const size = parseFloat(cs.fontSize); \
                  if (size < arguments[2]) { \
                      const test = el.getAttribute('data-test'); \
-                     out.push(el.localName + (el.className ? '.' + String(el.className).trim().split(/\\s+/).join('.') : '') \
+                     const classes = (el.getAttribute('class') || '').trim(); \
+                     out.push(el.localName + (classes ? '.' + classes.split(/\\s+/).join('.') : '') \
                          + (test ? `[data-test=${test}]` : '') \
                          + ` at ${cs.fontSize}: ${JSON.stringify(words.slice(0, 32))}`); \
                  } \
@@ -225,11 +227,13 @@ impl TestDriver {
         name: &str,
         millis: f64,
     ) -> Result<()> {
+        let millis = finite("an animation time", millis)?;
+
         self.inner.execute(
             "const animation = arguments[0].getAnimations().find(a => a.animationName === arguments[1]); \
              if (!animation) throw new Error('Missing animation: ' + arguments[1]); \
              animation.pause(); animation.currentTime = arguments[2];",
-            vec![element.inner.to_json()?, serde_json::json!(name), serde_json::json!(millis)],
+            vec![element.inner.to_json()?, serde_json::json!(name), millis],
         ).await?;
         Ok(())
     }

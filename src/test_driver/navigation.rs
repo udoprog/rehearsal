@@ -176,9 +176,10 @@ impl TestDriver {
 
     /// Run `run` in a second tab showing the page this one shows, then close
     /// it and come back. The tab is sized as every test's first one is, and
-    /// `run` is what waits for the page to come up. A test watching for errors
-    /// goes on watching in the second tab, and what the page there threw fails
-    /// it as it would the test; a test that never asked for the watch is left
+    /// the window gets back the size it had once it is closed. `run` is what
+    /// waits for the page to come up. A test watching for errors goes on
+    /// watching in the second tab, and what the page there threw fails it as
+    /// it would the test; a test that never asked for the watch is left
     /// unwatched there too.
     pub async fn in_second_tab(&self, run: impl AsyncFnOnce() -> Result<()>) -> Result<()> {
         self.in_second_context(true, run).await
@@ -442,6 +443,7 @@ impl TestDriver {
     ) -> Result<()> {
         let original = self.inner.window().await?;
         let url = self.inner.current_url().await?;
+        let rect = self.inner.get_window_rect().await?;
         let opened = if tab {
             self.inner.new_tab().await?
         } else {
@@ -465,6 +467,19 @@ impl TestDriver {
             self.inner.switch_to_window(opened).await?;
             self.inner.close_window().await?;
             self.inner.switch_to_window(original).await?;
+
+            // A tab shares its window with the first, so sizing one sized both.
+            if tab {
+                self.inner
+                    .set_window_rect(
+                        rect.x,
+                        rect.y,
+                        u32::try_from(rect.width).context("the window's width")?,
+                        u32::try_from(rect.height).context("the window's height")?,
+                    )
+                    .await?;
+            }
+
             Ok(())
         }
         .await;
