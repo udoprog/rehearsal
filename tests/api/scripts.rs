@@ -1,7 +1,8 @@
 //! What is injected into the page: `watch_for_errors`, `error_seen`,
 //! `ensure_no_errors`,
 //! `capture_clipboard`, `wait_copied`, `delay_websocket_sends`,
-//! `stop_delaying_websocket_sends`, `watch_mutations` and `mutations`.
+//! `stop_delaying_websocket_sends`, `watch_mutations` and `mutations`, and what they say on a page
+//! that blocks them.
 
 use yew_e2e::prelude::*;
 
@@ -14,6 +15,7 @@ pub const PAGE: Page = Page {
 <button data-test="reject">Reject</button>
 <button data-test="complain">Complain</button>
 <button data-test="copy">Copy</button>
+<button data-test="lose-clipboard">Lose the clipboard</button>
 <button data-test="send">Send</button>
 <button data-test="mutate">Mutate</button>
 <button data-test="recolour">Recolour</button>
@@ -28,6 +30,10 @@ on("throw", () => setTimeout(() => { throw new Error("boom"); }));
 on("reject", () => { Promise.reject("nope"); });
 on("complain", () => console.error("complained", 1));
 on("copy", () => { navigator.clipboard.writeText("copied text"); });
+on("lose-clipboard", () => {
+    Object.defineProperty(navigator, "clipboard", { value: undefined });
+    record("no clipboard");
+});
 const original = WebSocket.prototype.send;
 on("send", () => record(WebSocket.prototype.send === original ? "original send" : "patched send"));
 const watched = document.querySelector("[data-test=watched]");
@@ -45,6 +51,17 @@ on("declare", () => {
 });
 "##,
 };
+
+/// Where [`LOCKED`] is served, as [`Page::name`] is.
+pub const LOCKED_NAME: &str = "locked";
+
+/// A page that forbids inline scripts, served with [`LOCKED_POLICY`]. It has
+/// none of its own, so it is not a [`Page`].
+pub const LOCKED: &str =
+    "<!doctype html><html><head><title>locked</title></head><body>Locked</body></html>";
+
+/// The header [`LOCKED`] is served with.
+pub const LOCKED_POLICY: &str = "content-security-policy: script-src 'self'\r\n";
 
 /// A page whose own globals have the names the error watcher uses inside.
 pub const COLLIDE: Page = Page {
@@ -197,6 +214,61 @@ pub async fn capture_clipboard_again_forgets_an_earlier_copy(
 
     driver.press_nth("[data-test=copy]", 0).await?;
     driver.wait_copied("copied text").await
+}
+
+/// As outside a secure context, where a page has no clipboard to capture.
+pub async fn capture_clipboard_fails_on_a_page_without_one(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.press_nth("[data-test=lose-clipboard]", 0).await?;
+    logged_exactly(driver, ["no clipboard"]).await?;
+
+    let Err(error) = driver.capture_clipboard().await else {
+        bail!("captured a clipboard the page does not have");
+    };
+
+    let said = format!("{error:#}");
+    ensure!(said.contains("threw TypeError"), "it said {said:?}");
+    Ok(())
+}
+
+pub async fn injected_scripts_fail_on_a_page_that_blocks_them(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    driver.webdriver().goto(pages.address(LOCKED_NAME)).await?;
+
+    let outcomes = [
+        ("hold_fetches", driver.hold_fetches("").await),
+        (
+            "hold_websocket_sends",
+            driver.hold_websocket_sends(None).await,
+        ),
+        (
+            "delay_websocket_sends",
+            driver.delay_websocket_sends(10).await,
+        ),
+        ("block_local_storage", driver.block_local_storage().await),
+        ("capture_clipboard", driver.capture_clipboard().await),
+        ("watch_for_errors", driver.watch_for_errors().await),
+    ];
+
+    for (name, outcome) in outcomes {
+        let Err(error) = outcome else {
+            bail!("{name} passed on a page that blocked its script");
+        };
+
+        let said = format!("{error:#}");
+        ensure!(
+            said.contains("Content-Security-Policy"),
+            "{name} said {said:?}"
+        );
+    }
+
+    Ok(())
 }
 
 pub async fn delay_websocket_sends_patches_and_restores_send(

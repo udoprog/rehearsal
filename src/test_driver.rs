@@ -3,7 +3,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
@@ -87,20 +87,43 @@ impl TestDriver {
     /// not what the page sees. A `<script>` element added to the document
     /// runs as the page, and runs at once; it cannot read `arguments`, so the
     /// call it makes is built in the page, with `args` as JSON.
+    ///
+    /// Fails if the page's Content-Security-Policy kept the script from
+    /// running, or if `function` threw. Neither reaches WebDriver by itself,
+    /// so the script leaves its outcome in an attribute of its own element,
+    /// which both sides of the sandbox can read.
     async fn inject(&self, function: &str, args: Vec<serde_json::Value>) -> Result<()> {
         let script = "const [source, args] = arguments; \
              const inject = document.createElement('script'); \
-             inject.textContent = `(${source})(...${JSON.stringify(args)});`; \
+             inject.textContent = `{ \
+                 const script = document.currentScript; \
+                 try { \
+                     (${source})(...${JSON.stringify(args)}); \
+                     script.setAttribute('data-outcome', 'finished'); \
+                 } catch (e) { \
+                     script.setAttribute('data-outcome', 'threw ' + e); \
+                 } \
+             }`; \
              document.documentElement.appendChild(inject); \
-             inject.remove();";
+             inject.remove(); \
+             return inject.getAttribute('data-outcome');";
 
-        self.inner
+        let outcome = self
+            .inner
             .execute(
                 script,
                 vec![serde_json::json!(function), serde_json::json!(args)],
             )
             .await?;
-        Ok(())
+
+        match outcome.json().as_str() {
+            Some("finished") => Ok(()),
+            Some(threw) => bail!("a script injected into the page {threw}"),
+            None => bail!(
+                "a script injected into the page did not run, most likely because the page's \
+                 Content-Security-Policy forbids inline scripts"
+            ),
+        }
     }
 
     common!();

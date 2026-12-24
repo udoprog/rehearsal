@@ -89,9 +89,8 @@ impl TestDriver {
     ///
     /// The listener is installed by a script that keeps its names to itself,
     /// so it neither collides with the page's globals nor claims any the page
-    /// declares later. It marks the body `data-watching` once it is in place,
-    /// and this fails if that mark does not appear, since a watch that never
-    /// started would let every throw pass unheard.
+    /// declares later. This fails if that script did not run, since a watch
+    /// that never started would let every throw pass unheard.
     ///
     /// What it records for a thrown error is its message followed by its
     /// stack, since some browsers (Firefox) keep only the frames in the stack.
@@ -137,21 +136,7 @@ impl TestDriver {
              document.body.setAttribute('data-watching', ''); \
          }";
 
-        self.inject(function, Vec::new()).await?;
-
-        let watching = self
-            .inner
-            .execute(
-                "return document.body.hasAttribute('data-watching');",
-                Vec::new(),
-            )
-            .await?;
-
-        ensure!(
-            watching.json().as_bool() == Some(true),
-            "the script that watches the page for errors did not run"
-        );
-        Ok(())
+        self.inject(function, Vec::new()).await
     }
 
     /// What the page threw since [`Self::watch_for_errors`], if anything did.

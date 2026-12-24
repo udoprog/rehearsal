@@ -129,6 +129,15 @@ fn respond(path: &str) -> (&'static str, &'static str, &'static str, String) {
 
     let name = path.trim_start_matches('/');
 
+    if name == scripts::LOCKED_NAME {
+        return (
+            "200 OK",
+            "text/html; charset=utf-8",
+            scripts::LOCKED_POLICY,
+            scripts::LOCKED.to_owned(),
+        );
+    }
+
     if name.is_empty() {
         let links = PAGES
             .iter()
@@ -448,6 +457,8 @@ mod suite {
             watch_for_errors_keeps_out_of_the_page_globals,
             capture_clipboard_and_wait_copied,
             capture_clipboard_again_forgets_an_earlier_copy,
+            capture_clipboard_fails_on_a_page_without_one,
+            injected_scripts_fail_on_a_page_that_blocks_them,
             delay_websocket_sends_patches_and_restores_send,
             watch_mutations_counts_changes,
             mutations_refuses_a_page_loaded_again,
