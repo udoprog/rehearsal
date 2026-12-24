@@ -1,6 +1,16 @@
 #[cfg(test)]
 mod browser_death {
-    use crate::browser::browser_death;
+    use std::net::SocketAddr;
+
+    use thirtyfour::error::{WebDriverError, WebDriverErrorInfo, WebDriverErrorInner};
+
+    /// Where the driver in these tests answers.
+    const DRIVER: SocketAddr =
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 5123);
+
+    fn browser_death(error: &anyhow::Error) -> Option<&'static str> {
+        crate::browser::browser_death(error, DRIVER, false)
+    }
 
     #[test]
     fn a_dead_session_says_its_own_name() {
@@ -32,8 +42,9 @@ mod browser_death {
 
     #[test]
     fn a_driver_that_cannot_be_reached_is_also_a_death() {
-        let error = anyhow::anyhow!("error sending request for url (http://127.0.0.1:9/session)")
-            .context("finding the one element");
+        let error =
+            anyhow::anyhow!("error sending request for url (http://127.0.0.1:5123/session)")
+                .context("finding the one element");
 
         assert_eq!(browser_death(&error), Some("error sending request"));
     }
@@ -51,6 +62,104 @@ mod browser_death {
         );
     }
 
+    /// A WebDriver error is known by its type, whatever its text says.
+    #[test]
+    fn a_webdriver_error_is_read_by_its_type() {
+        let info = |said: &str| WebDriverErrorInfo::new(said.to_owned());
+
+        for (inner, death) in [
+            (
+                WebDriverErrorInner::InvalidSessionId(info("gone")),
+                Some("invalid session id"),
+            ),
+            (
+                WebDriverErrorInner::FatalError("closed".to_owned()),
+                Some("session terminated"),
+            ),
+            (
+                WebDriverErrorInner::UnknownError(info("session deleted because of page crash")),
+                Some("session deleted because of page crash"),
+            ),
+            (
+                WebDriverErrorInner::HttpError(
+                    "error sending request for url (http://127.0.0.1:5123/session/a/url)"
+                        .to_owned(),
+                ),
+                Some("error sending request"),
+            ),
+            (
+                WebDriverErrorInner::JavascriptError(info("the app said: invalid session id")),
+                None,
+            ),
+        ] {
+            let error = anyhow::Error::from(WebDriverError::from(inner)).context("pressing");
+            assert_eq!(browser_death(&error), death, "{error:?}");
+        }
+    }
+
+    /// A request the application under test refused is the test's failure,
+    /// even on a port the driver's own is the start of, unless the driver has
+    /// ended.
+    #[test]
+    fn an_app_request_is_not_a_browser_death() {
+        let error =
+            anyhow::anyhow!("error sending request for url (http://127.0.0.1:51234/api/users)")
+                .context("asking the app for its users");
+
+        assert_eq!(browser_death(&error), None);
+        assert_eq!(
+            crate::browser::browser_death(&error, DRIVER, true),
+            Some("error sending request")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_real_refused_request_is_not_a_browser_death() {
+        // Bound but not listening, so nothing else takes the port meanwhile.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+
+        let error = reqwest::Client::new()
+            .get(format!("http://{address}/api/users"))
+            .send()
+            .await
+            .unwrap_err();
+        let error = anyhow::Error::from(error).context("asking the app for its users");
+
+        assert_eq!(browser_death(&error), None, "{error:?}");
+        assert_eq!(
+            crate::browser::browser_death(&error, address, false),
+            Some("error sending request"),
+            "{error:?}"
+        );
+    }
+
+    /// A dead browser's report still says what the test failed with.
+    #[test]
+    fn a_browser_that_went_away_keeps_the_original_error() {
+        let error = anyhow::anyhow!("invalid session id").context("recycling-marker");
+        let error = crate::browser::gone_report(
+            "geckodriver",
+            "invalid session id",
+            ": geckodriver process killed (signal 9)",
+            "last-words-marker",
+            error,
+        );
+
+        assert_eq!(
+            error.to_string(),
+            "the browser went away (invalid session id): geckodriver process killed \
+             (signal 9); geckodriver last said: last-words-marker"
+        );
+        let causes: Vec<_> = error.chain().skip(1).map(ToString::to_string).collect();
+        assert_eq!(causes, ["recycling-marker", "invalid session id"]);
+
+        let said = format!("{error:?}");
+        assert!(said.contains("the browser went away"), "{said}");
+        assert!(said.contains("recycling-marker"), "{said}");
+    }
+
     #[test]
     fn anything_else_stays_an_ordinary_failure() {
         for said in [
@@ -58,6 +167,7 @@ mod browser_death {
             "the test was still running after 30s, which is --timeout",
             "the page threw: something a component said",
             "no such element: unable to locate the button",
+            "the banner reads \"Your session terminated\", not \"Welcome\"",
         ] {
             let error = anyhow::anyhow!("{said}");
             assert_eq!(browser_death(&error), None, "{said} is not a death");

@@ -85,10 +85,11 @@ impl OwnedProcess {
 }
 
 impl OwnedProcess {
-    /// The signal the driver process ended by, without reaping it: only
-    /// [`OwnedProcess::reap`] may, so its group is forgotten first.
+    /// The code and status the driver process ended with, once it has, without
+    /// reaping it: only [`OwnedProcess::reap`] may, so its group is forgotten
+    /// first.
     #[cfg(target_os = "linux")]
-    fn killed_by(&self) -> Option<i32> {
+    fn exit(&self) -> Option<(i32, i32)> {
         let pid = libc::id_t::try_from(self.child.id()?).ok()?;
         // SAFETY: an all-zero siginfo_t is a valid value for waitid to fill.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -104,13 +105,29 @@ impl OwnedProcess {
         // SAFETY: waitid succeeded, so the SIGCHLD fields are the ones set;
         // a zero pid means the child has not changed state.
         let (exited, status) = unsafe { (info.si_pid(), info.si_status()) };
-        let killed = info.si_code == libc::CLD_KILLED || info.si_code == libc::CLD_DUMPED;
-        (peeked == 0 && exited != 0 && killed).then_some(status)
+        (peeked == 0 && exited != 0).then_some((info.si_code, status))
+    }
+
+    /// The signal the driver process ended by.
+    #[cfg(target_os = "linux")]
+    fn killed_by(&self) -> Option<i32> {
+        let (code, status) = self.exit()?;
+        (code == libc::CLD_KILLED || code == libc::CLD_DUMPED).then_some(status)
     }
 
     #[cfg(not(target_os = "linux"))]
     fn killed_by(&self) -> Option<i32> {
         None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ended(&self) -> bool {
+        self.exit().is_some()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn ended(&self) -> bool {
+        false
     }
 }
 
@@ -602,6 +619,12 @@ impl Driver {
         self.process.killed_by()
     }
 
+    /// Whether the driver process is known to have ended. Where that cannot be
+    /// asked without reaping it, both its pipes being closed says so.
+    pub(crate) fn ended(&self) -> bool {
+        self.process.ended() || !(self.stdout_open || self.stderr_open)
+    }
+
     pub(crate) async fn terminate(&mut self) -> Result<()> {
         self.process.reap().await
     }
@@ -921,9 +944,12 @@ pub(crate) mod lifecycle_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_killed_driver_says_its_signal_and_is_still_reaped() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "kill -KILL $$"]);
+        let mut command = Command::new("sleep");
+        command.arg("60");
         let mut killed = OwnedProcess::spawn(&mut command).unwrap();
+        let pid = killed.child.id().unwrap() as i32;
+        // SAFETY: the pid is the child just spawned, which is not reaped yet.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         let signal = timeout(STARTUP_TIMEOUT, async {
             loop {
                 if let Some(signal) = killed.killed_by() {
@@ -935,6 +961,7 @@ pub(crate) mod lifecycle_tests {
         .await
         .unwrap();
         assert_eq!(signal, libc::SIGKILL);
+        assert!(killed.ended());
         assert_eq!(killed.killed_by(), Some(libc::SIGKILL), "peeking reaped it");
         killed.reap().await.unwrap();
 
@@ -942,13 +969,19 @@ pub(crate) mod lifecycle_tests {
         command.arg("60");
         let mut running = OwnedProcess::spawn(&mut command).unwrap();
         assert_eq!(running.killed_by(), None);
+        assert!(!running.ended());
         running.reap().await.unwrap();
 
-        let mut command = Command::new("sh");
-        command.args(["-c", "exit 3"]);
-        let mut exited = OwnedProcess::spawn(&mut command).unwrap();
-        exited.child.wait().await.unwrap();
+        let mut exited = OwnedProcess::spawn(&mut Command::new("false")).unwrap();
+        timeout(STARTUP_TIMEOUT, async {
+            while !exited.ended() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an exit is an end, before it is reaped");
         assert_eq!(exited.killed_by(), None, "an exit is not a kill");
+        exited.reap().await.unwrap();
     }
 
     pub(crate) async fn fake(address: SocketAddr) -> (Driver, i32) {

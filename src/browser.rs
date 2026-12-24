@@ -3,6 +3,7 @@
 //! that failed from a browser that went away.
 
 use std::fmt::Write;
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::FutureExt;
+use thirtyfour::error::WebDriverErrorInner;
 use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
@@ -235,6 +237,11 @@ impl Browser {
         .await
     }
 
+    /// [`browser_death`], as this browser's driver stands.
+    fn death(&self, error: &anyhow::Error) -> Option<&'static str> {
+        browser_death(error, self.webdriver.address, self.webdriver.ended())
+    }
+
     /// Take the browser and its driver down.
     ///
     /// A quit that only timed out comes back as `Ok(Some(_))` once the
@@ -273,52 +280,73 @@ impl Drop for Browser {
 /// The window every test starts with; see [`Browser::reset`].
 pub(crate) const WINDOW: (u32, u32) = (1600, 1000);
 
-/// The words a session or a connection that is no longer there says, matched
-/// against every link of an error's chain. `invalid session id` is the
+/// The words a session that is no longer there says, matched against every link
+/// of an error's chain but a script's own error. `invalid session id` is the
 /// WebDriver protocol's own answer to a command for a session that is gone,
-/// and `session id is invalid` is thirtyfour's wrapper over it; the page
-/// crash and the terminated session are the two ways the session dies without
-/// a command naming it; marionette's undecodable response is how geckodriver
-/// answers the first command after Firefox, or the content process it was
-/// talking to, was killed; the last two are this side of the connection - the
-/// runner's own answer when the driver process has ended, and what the HTTP
-/// client answers once that driver cannot be reached. Anything else an error
-/// can say stays an ordinary failure, because a session death is the one
-/// failure here that is not the test's.
+/// and `session id is invalid` is thirtyfour's wrapper over it; the page crash
+/// is how the session dies without a command naming it; marionette's
+/// undecodable response is how geckodriver answers the first command after
+/// Firefox, or the content process it was talking to, was killed; the last is
+/// the runner's own answer when the driver process has ended.
+///
+/// They are looked for in plain text too, because a test that unwraps or
+/// reformats a WebDriver error leaves nothing else of it.
 const SESSION_DEATH: &[&str] = &[
     "invalid session id",
     "session id is invalid",
     "session deleted because of page crash",
-    "session terminated",
     "the webdriver server's output ended",
     "failed to decode response from marionette",
-    "error sending request",
 ];
+
+/// What the HTTP client says of any request it could not send, whoever it was
+/// sent to.
+const UNSENT: &str = "error sending request";
 
 /// Whether an error is the browser or its driver being gone, and the words
 /// that said so.
-pub(crate) fn browser_death(error: &anyhow::Error) -> Option<&'static str> {
-    let mut source: Option<&dyn std::error::Error> = Some(error.as_ref());
+///
+/// `driver` is where the driver answers, and `ended` whether its process is
+/// gone. A request that could not be sent is a death only when it was for the
+/// driver, or the driver has ended: a test also makes requests of its own, and
+/// one its application refuses is that test's failure.
+pub(crate) fn browser_death(
+    error: &anyhow::Error,
+    driver: SocketAddr,
+    ended: bool,
+) -> Option<&'static str> {
+    let driver = format!("http://{driver}/");
 
-    while let Some(error) = source {
-        let said = error.to_string().to_lowercase();
-
-        if let Some(mark) = SESSION_DEATH.iter().find(|mark| said.contains(**mark)) {
-            return Some(mark);
+    error.chain().find_map(|error| {
+        match error
+            .downcast_ref::<WebDriverError>()
+            .map(WebDriverError::as_inner)
+        {
+            Some(WebDriverErrorInner::InvalidSessionId(..)) => return Some("invalid session id"),
+            Some(WebDriverErrorInner::FatalError(..)) => return Some("session terminated"),
+            // What the page's own script threw, in the application's words.
+            Some(WebDriverErrorInner::JavascriptError(..)) => return None,
+            _ => {}
         }
 
-        source = error.source();
-    }
+        let said = error.to_string().to_lowercase();
 
-    None
+        if said.contains(UNSENT) && (ended || said.contains(&driver)) {
+            return Some(UNSENT);
+        }
+
+        SESSION_DEATH
+            .iter()
+            .copied()
+            .find(|mark| said.contains(mark))
+    })
 }
 
-/// The one error a dead browser reports: what said the session was gone, and
-/// what the driver had to say for itself, which the runner was reading all
-/// along. The ordinary report is what a session death otherwise reads as -
-/// whatever the test was last waiting for - which is how one dead browser
-/// becomes two wrong tests.
-fn went_away(browser: &Browser, mark: &str) -> anyhow::Error {
+/// What a dead browser reports: what said the session was gone and what the
+/// driver had to say for itself, over the `error` that said it. Without the
+/// first a session death reads as whatever the test was last waiting for,
+/// which is how one dead browser becomes two wrong tests.
+fn went_away(browser: &Browser, mark: &str, error: anyhow::Error) -> anyhow::Error {
     let name = browser.webdriver.engine().driver();
     let killed = killed(
         name,
@@ -327,10 +355,20 @@ fn went_away(browser: &Browser, mark: &str) -> anyhow::Error {
         driver::oom_kills(),
     );
 
-    anyhow!(
-        "the browser went away ({mark}){killed}; {name} last said: {}",
-        driver_said(browser)
-    )
+    gone_report(name, mark, &killed, &driver_said(browser), error)
+}
+
+/// The wording of [`went_away`], which keeps `error` as its cause.
+pub(crate) fn gone_report(
+    name: &str,
+    mark: &str,
+    killed: &str,
+    said: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    error.context(format!(
+        "the browser went away ({mark}){killed}; {name} last said: {said}"
+    ))
 }
 
 /// Why a browser went away, where something says it was killed: its driver
@@ -422,12 +460,12 @@ pub(crate) async fn run_one<F: Fixture>(
                 }
             }
             Err(error) => {
-                if let Some(mark) = browser_death(&error) {
+                if let Some(mark) = browser.death(&error) {
                     let fixture_result = phase(Phase::FixtureQuit, prev.quit()).await;
-                    let mut error = went_away(browser, mark);
+                    let mut error = went_away(browser, mark, error);
 
                     if let Err(quit) = fixture_result {
-                        error = error.context(format!("the fixture also failed to quit: {quit}"));
+                        error = error.context(format!("the fixture also failed to quit: {quit:#}"));
                     }
 
                     return RunOutcome {
@@ -481,11 +519,11 @@ pub(crate) async fn run_one<F: Fixture>(
 
     let fixture_result = phase(Phase::FixtureQuit, fixture.quit()).await;
 
-    if let Some(mark) = browser_death(&error) {
-        let mut error = went_away(browser, mark);
+    if let Some(mark) = browser.death(&error) {
+        let mut error = went_away(browser, mark, error);
 
         if let Err(quit) = fixture_result {
-            error = error.context(format!("the fixture also failed to quit: {quit}"));
+            error = error.context(format!("the fixture also failed to quit: {quit:#}"));
         }
 
         return RunOutcome {
