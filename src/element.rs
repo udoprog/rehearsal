@@ -1,13 +1,13 @@
 //! [`TestElement`], one element a lookup found.
 
-use anyhow::ensure;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use thirtyfour::common::types::ElementRect;
 use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
 use crate::finding::common;
-use crate::{Holding, IntoBy, Waiting};
+use crate::page_file::{FILE_LIST, encode};
+use crate::{Holding, IntoBy, PageFile, Waiting};
 
 /// The first step of a drag along one axis: up to 8px towards `offset`, never
 /// past it, so that the rest of the drag moves `offset` less this.
@@ -383,6 +383,42 @@ impl TestElement {
     pub async fn send_keys(&self, keys: &str) -> Result<()> {
         tracing::trace!(?keys, "Sending keys to element");
         self.inner.send_keys(keys).await?;
+        Ok(())
+    }
+
+    /// Choose `files` in this file input, as picking them in the browser's own
+    /// dialog does, without them being on the disk.
+    ///
+    /// Fails where the element is not a file input, is disabled, or takes one
+    /// file and is given several.
+    pub async fn choose_files<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a PageFile>,
+    ) -> Result<()> {
+        tracing::trace!("Choosing files");
+
+        let script = format!(
+            "{FILE_LIST} \
+             const [input, files] = arguments; \
+             if (input.type !== 'file') return 'is not a file input'; \
+             if (input.disabled) return 'is disabled'; \
+             if (files.length > 1 && !input.multiple) return 'takes one file'; \
+             input.files = fileList(files).files; \
+             input.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }})); \
+             input.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+             return null;"
+        );
+
+        let refused = self
+            .inner
+            .handle()
+            .execute(script, vec![self.inner.to_json()?, encode(files)])
+            .await?;
+
+        if let Some(why) = refused.json().as_str() {
+            bail!("cannot choose files: the element {why}");
+        }
+
         Ok(())
     }
 

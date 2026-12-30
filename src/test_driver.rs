@@ -15,6 +15,7 @@ mod attributes;
 mod canvas;
 mod capture;
 mod drag;
+mod files;
 mod input;
 mod keyboard;
 mod marks;

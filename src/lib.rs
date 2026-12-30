@@ -217,6 +217,7 @@ pub mod harness;
 #[cfg(test)]
 mod lib_tests;
 mod output;
+mod page_file;
 mod run_lock;
 mod sessions;
 mod test_driver;
@@ -226,6 +227,7 @@ pub use self::dist::{dist, target_dir, workspace_root};
 pub use self::driver::Engine;
 pub use self::element::TestElement;
 pub use self::finding::{IntoBy, POLL_INTERVAL};
+pub use self::page_file::PageFile;
 pub use self::test_driver::{CanvasSize, TestDriver};
 
 pub(crate) use self::browser::{Browser, Holding, RunOutcome, WINDOW, Waiting, overran, run_one};

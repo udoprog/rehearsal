@@ -24,6 +24,7 @@ mod attributes;
 mod canvas;
 mod capture;
 mod drag;
+mod files;
 mod finding;
 mod frame;
 mod input;
@@ -55,6 +56,7 @@ const PAGES: &[&Page] = &[
     &canvas::PAGE,
     &capture::PAGE,
     &drag::PAGE,
+    &files::PAGE,
     &finding::PAGE,
     &frame::PAGE,
     &input::PAGE,
@@ -397,6 +399,13 @@ mod suite {
             drag_off_leaves_the_target,
             external_files_drop_onto_a_target,
             native_drag_over_carries_with_the_pointer,
+        },
+        files::{
+            choose_files_hands_a_page_bytes,
+            choose_files_refuses_what_a_person_could_not_do,
+            page_files_drop_onto_a_target,
+            capture_downloads_keeps_what_the_page_saves,
+            take_download_says_what_went_wrong,
         },
         wheel::{
             wheel_turns_down,

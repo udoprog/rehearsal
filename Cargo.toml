@@ -16,6 +16,7 @@ categories = ["development-tools::testing", "wasm", "web-programming"]
 
 [dependencies]
 anyhow = "1.0.99"
+base64 = "0.23.1"
 clap = { version = "4.5", features = ["derive"] }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 musli = { version = "0.2.1", features = ["json"] }
