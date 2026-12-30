@@ -1,8 +1,8 @@
 //! Files in and out of a page without the disk: `choose_files`,
 //! `page_files`, `capture_downloads`, `downloads_kept` and `take_download`.
 
-use yew_e2e::PageFile;
-use yew_e2e::prelude::*;
+use rehearsal::PageFile;
+use rehearsal::prelude::*;
 
 use crate::{DOWNLOAD, Page, Pages, logged, logged_exactly};
 

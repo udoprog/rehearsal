@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use anyhow::Error;
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{BRIEF, Page, Pages, eval, logged};
 

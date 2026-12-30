@@ -1,12 +1,13 @@
-//! [<img alt="github" src="https://img.shields.io/badge/github-udoprog/yew--e2e-8da0cb?style=for-the-badge&logo=github" height="20">](https://github.com/udoprog/yew-e2e)
-//! [<img alt="crates.io" src="https://img.shields.io/crates/v/yew-e2e.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/yew-e2e)
-//! [<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-yew--e2e-66c2a5?style=for-the-badge&logoColor=white&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMi00MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMi0zOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMi00MS40di0uNmwxMDItMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">](https://docs.rs/yew-e2e)
+//! [<img alt="github" src="https://img.shields.io/badge/github-udoprog/rehearsal-8da0cb?style=for-the-badge&logo=github" height="20">](https://github.com/udoprog/rehearsal)
+//! [<img alt="crates.io" src="https://img.shields.io/crates/v/rehearsal.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/rehearsal)
+//! [<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-rehearsal-66c2a5?style=for-the-badge&logoColor=white&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMi00MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMi0zOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMi00MS40di0uNmwxMDItMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">](https://docs.rs/rehearsal)
 //!
 //! Browser tests for web applications, and the runner that drives them.
 //!
-//! Written for [Yew] applications built with [Trunk], though nothing here depends
-//! on either: a suite names the [`Fixture`] that starts the application under test
-//! for every test, and each test is handed a [`TestDriver`] pointed at it.
+//! Works with any web application, whatever it is written in: a suite names the
+//! [`Fixture`] that starts the application under test for every test, and each test
+//! is handed a [`TestDriver`] pointed at it. Frontends built with [Trunk], such as
+//! [Yew] applications, are built by the runner itself.
 //!
 //! What the runner takes care of:
 //!
@@ -31,8 +32,8 @@
 //! the application for one test and says where the browser should go:
 //!
 //! ```no_run
-//! use yew_e2e::prelude::*;
-//! use yew_e2e::{Config, Fixture, Frontend};
+//! use rehearsal::prelude::*;
+//! use rehearsal::{Config, Fixture, Frontend};
 //!
 //! struct App {
 //!     url: String,
@@ -60,14 +61,14 @@
 //! }
 //!
 //! mod greeting {
-//!     use yew_e2e::prelude::*;
+//!     use rehearsal::prelude::*;
 //!
 //!     pub async fn says_hello<F>(driver: &mut TestDriver, _: &mut F) -> Result<()> {
 //!         driver.wait_texts("h1", ["Hello"]).await
 //!     }
 //! }
 //!
-//! yew_e2e::harness! {
+//! rehearsal::harness! {
 //!     App;
 //!     greeting::{says_hello},
 //! }
@@ -88,7 +89,7 @@
 //! under `--include-ignored` or `--ignored`:
 //!
 //! ```ignore
-//! yew_e2e::harness! {
+//! rehearsal::harness! {
 //!     App;
 //!     cart::{adds_an_item, removes_an_item},
 //!     login::{remembers_the_user(signed_in)},
@@ -103,7 +104,7 @@
 //! fixture serves itself:
 //!
 //! ```sh
-//! cargo run -p yew-e2e --example static_page
+//! cargo run -p rehearsal --example static_page
 //! ```
 //!
 //! <br>
@@ -153,7 +154,7 @@
 //! | `--grace SECONDS` | How long a running test is given to finish after Ctrl-C, SIGTERM or SIGHUP. Defaults to 30. A second signal ends the run at once. |
 //! | `--lock target\|project\|none` | Which other runs this one waits for: those in the same build directory (the default), every worktree of the Git project, or none. |
 //! | `--lock-wait SECONDS` | How long to wait for that lock. Defaults to 300; 0 waits for ever. |
-//! | `--max-browsers N` | How many browsers every yew-e2e run of this user on the machine may have open at once between them; 0 is no limit. Defaults to the memory available when the run starts over about 1 GiB a Firefox or 512 MiB a Chrome, at least 1 (4 where that cannot be read, off Linux). Runs only share a budget as far as they agree on its size. |
+//! | `--max-browsers N` | How many browsers every rehearsal run of this user on the machine may have open at once between them; 0 is no limit. Defaults to the memory available when the run starts over about 1 GiB a Firefox or 512 MiB a Chrome, at least 1 (4 where that cannot be read, off Linux). Runs only share a budget as far as they agree on its size. |
 //! | `--max-browsers-wait SECONDS` | How long opening a browser waits for a slot in that budget before the run stops, leaving what is left not run. Defaults to 300; 0 waits for ever. |
 //!
 //! | Variable | |
@@ -167,13 +168,13 @@
 //! | `E2E_MOTION` | `reduce` or `normal`, for the motion preference the browser reports (Firefox). |
 //! | `E2E_SCALE` | The device pixel ratio the browser reports. |
 //! | `E2E_SHOTS` | Where [`TestDriver::snapshot`] writes; relative to `target/e2e-shots`. |
-//! | `E2E_MAX_BROWSERS` | As `--max-browsers`. Slots are lock files in `$XDG_RUNTIME_DIR/yew-e2e`, else `yew-e2e-<uid>` in the temporary directory. |
+//! | `E2E_MAX_BROWSERS` | As `--max-browsers`. Slots are lock files in `$XDG_RUNTIME_DIR/rehearsal`, else `rehearsal-<uid>` in the temporary directory. |
 //!
 //! [`Config::lock_name`]: crate::Config::lock_name
 //! [`Config::sessions_dir`]: crate::Config::sessions_dir
 //! [`Config::timeout`]: crate::Config::timeout
 //! [`dist()`]: crate::dist
-//! [`examples/static_page.rs`]: https://github.com/udoprog/yew-e2e/blob/main/examples/static_page.rs
+//! [`examples/static_page.rs`]: https://github.com/udoprog/rehearsal/blob/main/examples/static_page.rs
 //! [`Fixture`]: crate::Fixture
 //! [`Frontend::None`]: crate::Frontend::None
 //! [`Frontend::Trunk(dir)`]: crate::Frontend::Trunk
@@ -232,7 +233,7 @@ pub use self::test_driver::{CanvasSize, TestDriver};
 
 pub(crate) use self::browser::{Browser, Holding, RunOutcome, WINDOW, Waiting, overran, run_one};
 
-/// What a test file needs in scope, in one `use yew_e2e::prelude::*;`.
+/// What a test file needs in scope, in one `use rehearsal::prelude::*;`.
 ///
 /// That is [`anyhow`](mod@anyhow)'s [`Result`] and error macros, the whole of
 /// `thirtyfour`'s prelude (among it [`By`], [`Key`] and [`WebDriver`]), and
@@ -343,7 +344,7 @@ impl Default for Config {
             about: String::from("A browser suite."),
             frontend: Frontend::Trunk(PathBuf::new()),
             frontend_env: Vec::new(),
-            lock: String::from("yew-e2e.lock"),
+            lock: String::from("rehearsal.lock"),
             sessions: String::from("e2e-sessions"),
             timeout: None,
         }

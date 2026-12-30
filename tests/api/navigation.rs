@@ -2,7 +2,7 @@
 //! four), `wait_page`, `visit`, `wait_window`, `in_new_tab`, `in_new_window`, `set_window_size`,
 //! `what_the_page_says` and `local_clock`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, eval};
 

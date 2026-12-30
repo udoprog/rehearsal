@@ -469,7 +469,7 @@ macro_rules! common {
         /// # Examples
         ///
         /// ```no_run
-        /// use yew_e2e::prelude::*;
+        /// use rehearsal::prelude::*;
         ///
         /// async fn rename(driver: &TestDriver) -> Result<String> {
         ///     driver
@@ -594,7 +594,7 @@ pub(crate) use common;
 /// # Examples
 ///
 /// ```no_run
-/// use yew_e2e::prelude::*;
+/// use rehearsal::prelude::*;
 ///
 /// async fn lookups(driver: &TestDriver) -> Result<()> {
 ///     // A CSS selector.

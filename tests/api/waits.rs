@@ -5,8 +5,8 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use rehearsal::prelude::*;
 use tokio::time;
-use yew_e2e::prelude::*;
 
 use crate::{BRIEF, Page, Pages};
 

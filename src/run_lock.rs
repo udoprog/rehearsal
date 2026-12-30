@@ -183,7 +183,7 @@ fn held(file: &File, path: &Path) -> Result<bool> {
 mod tests {
     use super::*;
 
-    const NAME: &str = "yew-e2e.lock";
+    const NAME: &str = "rehearsal.lock";
     use std::process::{Child, Stdio};
     use std::time::{Duration, Instant};
 
@@ -211,12 +211,12 @@ mod tests {
 
     #[test]
     fn child_runner() {
-        let Some(directory) = std::env::var_os("YEW_E2E_LOCK_TEST_DIR") else {
+        let Some(directory) = std::env::var_os("REHEARSAL_LOCK_TEST_DIR") else {
             return;
         };
         let _lock = acquire(Some(Path::new(&directory)), NAME, None).unwrap();
         std::fs::write(
-            std::env::var_os("YEW_E2E_LOCK_TEST_READY").unwrap(),
+            std::env::var_os("REHEARSAL_LOCK_TEST_READY").unwrap(),
             "ready",
         )
         .unwrap();
@@ -352,8 +352,8 @@ mod tests {
         let mut runner = Runner(
             Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "run_lock::tests::child_runner", "--nocapture"])
-                .env("YEW_E2E_LOCK_TEST_DIR", &held_by_child)
-                .env("YEW_E2E_LOCK_TEST_READY", &ready)
+                .env("REHEARSAL_LOCK_TEST_DIR", &held_by_child)
+                .env("REHEARSAL_LOCK_TEST_READY", &ready)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),

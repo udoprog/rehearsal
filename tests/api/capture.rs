@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{DOWNLOAD, Page, Pages};
 
@@ -97,7 +97,7 @@ pub async fn snapshot_follows_e2e_shots(driver: &mut TestDriver, pages: &mut Pag
     let dir = PathBuf::from(dir);
     let dir = match dir.is_absolute() {
         true => dir,
-        false => yew_e2e::target_dir()?.join("e2e-shots").join(dir),
+        false => rehearsal::target_dir()?.join("e2e-shots").join(dir),
     };
     let path = dir.join(format!("{NAME}.png"));
     let _ = std::fs::remove_file(&path);

@@ -2515,11 +2515,11 @@ mod rerun_hint_tests {
     fn an_integration_test_is_named_with_test() {
         for exe in [
             "/w/target/debug/deps/api-5d4aace97df90d4a",
-            "/w/target/debug/build/yew-e2e/5d4aace97df90d4a/out/api-5d4aace97df90d4a",
+            "/w/target/debug/build/rehearsal/5d4aace97df90d4a/out/api-5d4aace97df90d4a",
         ] {
             assert_eq!(
-                rerun_hint(Some("yew-e2e"), Some(Path::new(exe)), None),
-                "cargo test -p yew-e2e --test api -- --last-session"
+                rerun_hint(Some("rehearsal"), Some(Path::new(exe)), None),
+                "cargo test -p rehearsal --test api -- --last-session"
             );
         }
     }
@@ -2529,18 +2529,18 @@ mod rerun_hint_tests {
     #[test]
     fn an_example_beside_the_tests_is_told_by_its_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
-        let unit = dir.path().join("debug/build/yew-e2e/5d4aace97df90d4a");
+        let unit = dir.path().join("debug/build/rehearsal/5d4aace97df90d4a");
         let fingerprint = unit.join("fingerprint");
         std::fs::create_dir_all(&fingerprint).unwrap();
         std::fs::write(fingerprint.join("test-example-static_page"), "").unwrap();
 
         assert_eq!(
             rerun_hint(
-                Some("yew-e2e"),
+                Some("rehearsal"),
                 Some(&unit.join("out/static_page-5d4aace97df90d4a")),
                 None
             ),
-            "cargo run -p yew-e2e --example static_page -- --last-session"
+            "cargo run -p rehearsal --example static_page -- --last-session"
         );
     }
 
@@ -2551,8 +2551,8 @@ mod rerun_hint_tests {
             "/w/target/debug/examples/static_page-9cde5bb8f39ff32d",
         ] {
             assert_eq!(
-                rerun_hint(Some("yew-e2e"), Some(Path::new(exe)), None),
-                "cargo run -p yew-e2e --example static_page -- --last-session"
+                rerun_hint(Some("rehearsal"), Some(Path::new(exe)), None),
+                "cargo run -p rehearsal --example static_page -- --last-session"
             );
         }
     }
@@ -2579,17 +2579,17 @@ mod rerun_hint_tests {
         for (exe, command) in [
             (
                 "/w/target/debug/deps/api-5d4aace97df90d4a",
-                "cargo test -p yew-e2e --test api --",
+                "cargo test -p rehearsal --test api --",
             ),
             (
                 "/w/target/debug/examples/static_page",
-                "cargo run -p yew-e2e --example static_page --",
+                "cargo run -p rehearsal --example static_page --",
             ),
             ("/w/target/debug/app-e2e", "/w/target/debug/app-e2e"),
         ] {
             for engine in Engine::ALL {
                 assert_eq!(
-                    rerun_hint(Some("yew-e2e"), Some(Path::new(exe)), Some(engine)),
+                    rerun_hint(Some("rehearsal"), Some(Path::new(exe)), Some(engine)),
                     format!("{command} --browser {engine} --last-session")
                 );
             }
@@ -2614,7 +2614,7 @@ struct Options {
     )]
     parallel: u16,
 
-    /// How many browsers every yew-e2e run on this machine may have open at
+    /// How many browsers every rehearsal run on this machine may have open at
     /// once between them. Zero is no limit. Defaults to E2E_MAX_BROWSERS,
     /// else the memory available over what one browser is budgeted at.
     #[arg(long, value_name = "N")]
@@ -3008,7 +3008,7 @@ mod selection_tests {
 /// [`Suite::add_ignored`].
 ///
 /// ```ignore
-/// yew_e2e::harness! {
+/// rehearsal::harness! {
 ///     App;
 ///     cart::{adds_an_item, removes_an_item},
 ///     login::{

@@ -27,7 +27,7 @@ impl PageFile {
     /// # Examples
     ///
     /// ```
-    /// use yew_e2e::PageFile;
+    /// use rehearsal::PageFile;
     ///
     /// let file = PageFile::new("notes.txt", "hello");
     /// assert_eq!(file.name(), "notes.txt");

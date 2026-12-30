@@ -42,7 +42,7 @@ const REMOVE_PAUSE: Duration = Duration::from_millis(50);
 /// directory of its own below it: macOS limits the socket's path to 103 bytes,
 /// of which the user's temporary directory there already takes 49 and Chrome's
 /// own part 40.
-const DIRECTORY_PREFIX: &str = "yew-e2e.";
+const DIRECTORY_PREFIX: &str = "rehearsal.";
 const DIRECTORY_RANDOM: usize = 4;
 
 /// The variables which say where temporary files go.

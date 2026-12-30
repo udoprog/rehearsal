@@ -4,7 +4,7 @@
 //! `stop_delaying_websocket_sends`, `watch_mutations` and `mutations`, and what they say on a page
 //! that blocks them.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{BRIEF, Page, Pages, eval, logged_exactly};
 

@@ -14,11 +14,11 @@
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
+use rehearsal::prelude::*;
+use rehearsal::{Config, Engine, Fixture, Frontend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use yew_e2e::prelude::*;
-use yew_e2e::{Config, Engine, Fixture, Frontend};
 
 mod attributes;
 mod canvas;
@@ -196,7 +196,7 @@ impl Fixture for Pages {
         Config::default()
             .about("The public TestDriver and TestElement API, against pages of its own.")
             .frontend(Frontend::None)
-            .lock_name("yew-e2e-api.lock")
+            .lock_name("rehearsal-api.lock")
             .sessions_dir("e2e-sessions-api")
     }
 
@@ -296,7 +296,7 @@ pub const BRIEF: Duration = Duration::from_millis(300);
 mod suite {
     use super::*;
 
-    yew_e2e::harness! {
+    rehearsal::harness! {
         Pages;
         waits::{
             wait_until_polls_until_the_condition_holds,
@@ -519,7 +519,7 @@ mod suite {
         },
     }
 
-    /// The harness's own entrypoint, which [`yew_e2e::harness!`] declares in
+    /// The harness's own entrypoint, which [`rehearsal::harness!`] declares in
     /// this module.
     pub(super) fn run() -> ! {
         main()

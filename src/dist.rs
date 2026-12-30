@@ -683,12 +683,12 @@ mod tests {
     fn frontend_env_is_applied_only_to_the_build_command() {
         let target = PathBuf::from("/tmp/e2e-wasm");
         let config = Config::default()
-            .frontend_env("YEW_E2E_TEST_OPT", "2")
-            .frontend_env("YEW_E2E_TEST_OPT", "s")
-            .frontend_env("YEW_E2E_TEST_TARGET", &target);
+            .frontend_env("REHEARSAL_TEST_OPT", "2")
+            .frontend_env("REHEARSAL_TEST_OPT", "s")
+            .frontend_env("REHEARSAL_TEST_TARGET", &target);
 
-        assert_eq!(std::env::var_os("YEW_E2E_TEST_OPT"), None);
-        assert_eq!(std::env::var_os("YEW_E2E_TEST_TARGET"), None);
+        assert_eq!(std::env::var_os("REHEARSAL_TEST_OPT"), None);
+        assert_eq!(std::env::var_os("REHEARSAL_TEST_TARGET"), None);
 
         let command = build_command(
             "trug",
@@ -706,11 +706,11 @@ mod tests {
             envs,
             vec![
                 (
-                    OsString::from("YEW_E2E_TEST_OPT"),
+                    OsString::from("REHEARSAL_TEST_OPT"),
                     Some(OsString::from("s"))
                 ),
                 (
-                    OsString::from("YEW_E2E_TEST_TARGET"),
+                    OsString::from("REHEARSAL_TEST_TARGET"),
                     Some(OsString::from("/tmp/e2e-wasm"))
                 ),
             ]

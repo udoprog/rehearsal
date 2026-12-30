@@ -1,6 +1,6 @@
 //! `local_storage`, `set_local_storage` and `block_local_storage`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, logged_exactly};
 

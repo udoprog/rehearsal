@@ -2,7 +2,7 @@
 //! `painted`, `color_alpha`, `color_shift`, `overflowing`, `page_overflow`,
 //! `clipped` and `small_text`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, eval, near};
 

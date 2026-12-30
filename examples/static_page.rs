@@ -2,16 +2,16 @@
 //! port of its own, so there is no frontend to build.
 //!
 //! ```text
-//! cargo run -p yew-e2e --example static_page
-//! cargo run -p yew-e2e --example static_page -- --list
-//! cargo run -p yew-e2e --example static_page -- --headed counter::
+//! cargo run -p rehearsal --example static_page
+//! cargo run -p rehearsal --example static_page -- --list
+//! cargo run -p rehearsal --example static_page -- --headed counter::
 //! ```
 
 use anyhow::Result;
+use rehearsal::{Config, Fixture, Frontend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use yew_e2e::{Config, Fixture, Frontend};
 
 const PAGE: &str = r#"<!doctype html>
 <html>
@@ -102,7 +102,7 @@ impl Fixture for Page {
 }
 
 mod greeting {
-    use yew_e2e::prelude::*;
+    use rehearsal::prelude::*;
 
     use super::Page;
 
@@ -116,7 +116,7 @@ mod greeting {
 }
 
 mod counter {
-    use yew_e2e::prelude::*;
+    use rehearsal::prelude::*;
 
     use super::Page;
 
@@ -150,7 +150,7 @@ mod counter {
     }
 }
 
-yew_e2e::harness! {
+rehearsal::harness! {
     Page;
     greeting::{says_hello, says_goodbye_when_renamed(renamed)},
     counter::{counts_presses, reset_shows_once_there_is_something_to_reset},

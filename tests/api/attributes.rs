@@ -2,7 +2,7 @@
 //! `pressed`, `checked`, `expanded`, `enabled`, `disabled`, `element`,
 //! `find_all_attrs` and `bands`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, near};
 

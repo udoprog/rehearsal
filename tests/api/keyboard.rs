@@ -1,7 +1,7 @@
 //! `press_key`, `hold_key`, `release_key`, `press_key_on`,
 //! `press_key_with_ctrl` and `press_key_with_shift`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, logged_exactly};
 

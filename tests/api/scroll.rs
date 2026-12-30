@@ -1,6 +1,6 @@
 //! `scroll_top`, `scroll_to_far_end` and `scroll_into_view`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, eval, logged};
 

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, eval};
 

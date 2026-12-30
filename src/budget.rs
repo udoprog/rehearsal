@@ -1,4 +1,4 @@
-//! **One budget of browsers for every yew-e2e run on the machine.**
+//! **One budget of browsers for every rehearsal run on the machine.**
 //!
 //! `--parallel` caps one run, but runs from several worktrees or projects stack,
 //! and enough browsers at once exhaust memory until the kernel starts killing
@@ -122,15 +122,15 @@ fn mem_available(meminfo: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// Where the budget's slots live: `$XDG_RUNTIME_DIR/yew-e2e`, which is per
+/// Where the budget's slots live: `$XDG_RUNTIME_DIR/rehearsal`, which is per
 /// user and cleared at logout, else a per-user directory under the system's
 /// temporary directory.
 pub(crate) fn directory() -> PathBuf {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(runtime).join("yew-e2e");
+        return PathBuf::from(runtime).join("rehearsal");
     }
 
-    std::env::temp_dir().join(format!("yew-e2e-{}", user()))
+    std::env::temp_dir().join(format!("rehearsal-{}", user()))
 }
 
 #[cfg(unix)]
@@ -157,7 +157,7 @@ impl Budget {
         }
 
         say_error!(
-            "waiting for a browser slot: all {} in {} are held by yew-e2e runs \
+            "waiting for a browser slot: all {} in {} are held by rehearsal runs \
              on this machine (--max-browsers, E2E_MAX_BROWSERS)",
             self.size,
             self.directory.display()
@@ -181,7 +181,7 @@ impl Budget {
             {
                 return Err(anyhow::Error::new(Exhausted).context(format!(
                     "gave up waiting for a browser slot after {}s: all {} in {} \
-                     are held by yew-e2e runs on this machine. Let them finish, \
+                     are held by rehearsal runs on this machine. Let them finish, \
                      raise --max-browsers or E2E_MAX_BROWSERS (0 is no limit) if \
                      the machine has the memory for more, or wait longer with \
                      --max-browsers-wait (0 waits for ever)",

@@ -272,8 +272,8 @@ impl TestDriver {
     /// frame alone while the driver is in it.
     ///
     /// ```no_run
-    /// # async fn phone(driver: &yew_e2e::TestDriver) -> anyhow::Result<()> {
-    /// let (width, height) = yew_e2e::TestDriver::PHONE;
+    /// # async fn phone(driver: &rehearsal::TestDriver) -> anyhow::Result<()> {
+    /// let (width, height) = rehearsal::TestDriver::PHONE;
     /// driver.in_frame(width, height).await?;
     /// driver.snapshot("on-a-phone").await?;
     /// driver.leave_frame().await?;

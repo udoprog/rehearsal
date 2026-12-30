@@ -3,9 +3,9 @@
 //! `release_fetches`, `disconnect_websockets` and `reconnect_websockets`,
 //! against an echo socket the fixture serves at `/socket`.
 
+use rehearsal::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use yew_e2e::prelude::*;
 
 use crate::{Page, Pages, log, logged, logged_exactly};
 

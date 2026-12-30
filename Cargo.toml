@@ -1,17 +1,17 @@
 [package]
-name = "yew-e2e"
+name = "rehearsal"
 version = "0.2.6"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 rust-version = "1.89"
 description = """
-Browser tests for Yew applications, and the runner that drives them.
+Browser tests for web applications, and the runner that drives them.
 """
-documentation = "https://docs.rs/yew-e2e"
+documentation = "https://docs.rs/rehearsal"
 readme = "README.md"
-repository = "https://github.com/udoprog/yew-e2e"
+repository = "https://github.com/udoprog/rehearsal"
 license = "MIT OR Apache-2.0"
-keywords = ["browser", "e2e", "testing", "webdriver", "yew"]
+keywords = ["browser", "e2e", "testing", "webdriver", "wasm"]
 categories = ["development-tools::testing", "wasm", "web-programming"]
 
 [dependencies]

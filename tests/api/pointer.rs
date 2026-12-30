@@ -6,7 +6,7 @@
 //! `drop_held_alt`, `cancel_pointer`, `release_all_input`, `middle_drag_by`,
 //! `pointer_drag_onto`).
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, logged, logged_exactly};
 

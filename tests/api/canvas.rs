@@ -1,6 +1,6 @@
 //! `canvas_size`, `canvas_columns` and `drawn_inside`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, near};
 

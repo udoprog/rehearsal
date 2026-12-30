@@ -1,7 +1,7 @@
 //! `send_keys`, `clear`, `focus`, `blur`, `focused_attr`, `text_selection`,
 //! `set_value` and `set_text`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, logged};
 

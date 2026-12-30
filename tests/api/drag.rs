@@ -2,7 +2,7 @@
 //! `external_files`, `drag_external_files`, `native_drag_over` and
 //! `native_release`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, logged, logged_exactly};
 

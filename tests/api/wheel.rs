@@ -1,6 +1,6 @@
 //! `wheel`, `wheel_across`, `wheel_alt`, `wheel_over` and `wheel_consumed`.
 
-use yew_e2e::prelude::*;
+use rehearsal::prelude::*;
 
 use crate::{Page, Pages, logged_exactly};
 
