@@ -195,6 +195,7 @@ mod lifecycle {
 
     struct Request {
         line: String,
+        body: String,
         reply: oneshot::Sender<Option<&'static str>>,
     }
 
@@ -230,8 +231,9 @@ mod lifecycle {
                     }
                     let mut body = vec![0; length];
                     socket.read_exact(&mut body).await.unwrap();
+                    let body = String::from_utf8(body).unwrap();
                     let (reply, response) = oneshot::channel();
-                    if tx.send(Request { line, reply }).is_err() {
+                    if tx.send(Request { line, body, reply }).is_err() {
                         break;
                     }
                     if let Ok(Some(body)) = response.await {
@@ -329,6 +331,52 @@ mod lifecycle {
         server.request("POST /session ").await.reply.send(Some(r#"{"value":{"error":"session not created","message":"startup-original-marker","stacktrace":""}}"#)).unwrap();
         let error = connecting.await.unwrap().err().unwrap();
         assert!(format!("{error:#}").contains("startup-original-marker"));
+        gone(pid).await;
+    }
+
+    /// A driver that knows nothing of WebDriver BiDi, or will not have it, still
+    /// gets a browser, whose pages are sized in a frame.
+    #[tokio::test]
+    async fn a_session_refused_for_bidi_is_opened_without_it() {
+        let mut server = Server::new().await;
+        let (driver, pid) = fake(server.address).await;
+        let mut caps = thirtyfour::DesiredCapabilities::firefox().into();
+        crate::browser::ask_for_bidi(&mut caps).unwrap();
+        let connecting = tokio::spawn(Browser::connect(
+            driver,
+            caps,
+            Instant::now() + STARTUP_TIMEOUT,
+        ));
+
+        for (path, asks, answer) in [
+            (
+                "POST /session ",
+                true,
+                r#"{"value":{"error":"invalid argument","message":"webSocketUrl is not known","stacktrace":""}}"#,
+            ),
+            (
+                "POST /session ",
+                false,
+                r#"{"value":{"sessionId":"fake-session","capabilities":{}}}"#,
+            ),
+            (
+                "POST /session/fake-session/timeouts ",
+                false,
+                r#"{"value":null}"#,
+            ),
+        ] {
+            let request = server.request(path).await;
+
+            for name in ["webSocketUrl", "unhandledPromptBehavior"] {
+                assert_eq!(request.body.contains(name), asks, "{}", request.body);
+            }
+
+            request.reply.send(Some(answer)).unwrap();
+        }
+
+        let browser = connecting.await.unwrap().unwrap();
+        assert!(browser.driver.viewport.is_none());
+        drop(browser);
         gone(pid).await;
     }
 

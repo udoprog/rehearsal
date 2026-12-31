@@ -26,6 +26,7 @@ mod scroll;
 mod sockets;
 mod storage;
 mod style;
+pub(crate) mod viewport;
 mod wheel;
 
 pub use self::canvas::CanvasSize;
@@ -54,6 +55,9 @@ pub struct TestDriver {
     /// The address the page is loaded through, while the suite is
     /// [staged](crate::Config::staged).
     pub(crate) forward: Option<crate::stage::Forward>,
+    /// What sizes a page without a frame, where the suite is
+    /// [staged](crate::Config::staged) and the browser can.
+    pub(crate) viewport: Option<self::viewport::Viewport>,
 }
 
 impl TestDriver {

@@ -106,6 +106,8 @@ impl App {
         driver.wait_text(testid("path"), path).await?;
         ensure!(driver.local_storage("count").await?.is_none());
         ensure!(driver.webdriver().title().await? == "Counter");
+        let size = size(driver).await?;
+        ensure!(size.0 == 1600, "it starts at {size:?}");
         Ok(())
     }
 }
@@ -121,6 +123,23 @@ async fn loaded(driver: &TestDriver) -> Result<f64> {
         .execute("return performance.timeOrigin;", Vec::new())
         .await?;
     at.json().as_f64().context("when the page was loaded")
+}
+
+/// The size of the page.
+async fn size(driver: &TestDriver) -> Result<(u32, u32)> {
+    let size = driver
+        .webdriver()
+        .execute(
+            "return [window.innerWidth, window.innerHeight];",
+            Vec::new(),
+        )
+        .await?;
+    Ok(size.convert()?)
+}
+
+/// Whether pages are kept, as they are but for `--fresh-pages`.
+fn staged() -> bool {
+    !std::env::args().any(|arg| arg == "--fresh-pages")
 }
 
 /// Each finds the application fresh, and leaves it anything but.
@@ -181,6 +200,12 @@ mod left_behind {
         driver.mark_page().await
     }
 
+    pub async fn a_size(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        let (width, height) = TestDriver::PHONE;
+        driver.in_frame(width, height).await
+    }
+
     pub async fn a_closed_tab(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
         fixture.is_fresh(driver, "/start").await?;
         let driver = driver.webdriver();
@@ -207,8 +232,7 @@ mod going {
         driver.wait_text(testid("count"), "1").await?;
         driver.wait_text(testid("pressed"), "0").await?;
         driver.wait_text(testid("server"), &fixture.name).await?;
-        let staged = !std::env::args().any(|arg| arg == "--fresh-pages");
-        ensure!((loaded(driver).await? == before) == staged);
+        ensure!((loaded(driver).await? == before) == staged());
 
         driver.webdriver().back().await?;
         let at = driver.webdriver().current_url().await?;
@@ -251,9 +275,77 @@ mod going {
     }
 }
 
+/// The application as a phone shows it.
+mod on_a_phone {
+    use super::*;
+
+    /// It is sized where it is, with what it had.
+    pub async fn in_place(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        driver.watch_for_errors().await?;
+        let before = loaded(driver).await?;
+        let ordinary = size(driver).await?;
+        driver.press_nth(testid("add"), 0).await?;
+        driver.wait_text(testid("count"), "1").await?;
+
+        for count in ["2", "3"] {
+            driver.in_frame(390, 844).await?;
+            ensure!(size(driver).await? == (390, 844));
+            ensure!((loaded(driver).await? == before) == staged());
+            driver.press_nth(testid("add"), 0).await?;
+            driver.wait_text(testid("count"), count).await?;
+
+            driver.leave_frame().await?;
+            ensure!((loaded(driver).await? == before) == staged());
+            driver.wait_text(testid("count"), count).await?;
+        }
+
+        ensure!(!staged() || size(driver).await? == ordinary);
+        Ok(())
+    }
+
+    /// Another address is shown at that size, a reload keeps it, and going
+    /// elsewhere leaves it.
+    pub async fn at_another_address(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+
+        driver.in_frame_at("/next", 390, 844).await?;
+        driver.wait_text(testid("path"), "/next").await?;
+        ensure!(size(driver).await? == (390, 844));
+
+        let before = loaded(driver).await?;
+        driver.reload().await?;
+        driver.wait_text(testid("path"), "/next").await?;
+        ensure!(loaded(driver).await? != before, "it was not loaded again");
+        ensure!(size(driver).await? == (390, 844));
+
+        driver
+            .in_second_tab(async || {
+                driver.wait_text(testid("path"), "/next").await?;
+                ensure!(size(driver).await?.0 == 1600);
+                Ok(())
+            })
+            .await?;
+        ensure!(size(driver).await? == (390, 844));
+
+        let before = loaded(driver).await?;
+        driver.route(&format!("{}/start", fixture.url)).await?;
+        driver.wait_text(testid("path"), "/start").await?;
+        ensure!(size(driver).await? == (390, 844));
+        ensure!(loaded(driver).await? == before, "routing loaded it again");
+
+        driver.go(&format!("{}/start", fixture.url)).await?;
+        driver.wait_text(testid("path"), "/start").await?;
+        ensure!(size(driver).await?.0 == 1600);
+        ensure!(driver.leave_frame().await.is_err(), "it was left already");
+        Ok(())
+    }
+}
+
 rehearsal::harness! {
     App;
     in_place::{one, two, three},
-    left_behind::{a_timer, a_hold, a_mark, a_closed_tab},
+    left_behind::{a_timer, a_hold, a_mark, a_size, a_closed_tab},
     going::{in_place, as_a_link_does, afresh_where_something_is_left},
+    on_a_phone::{in_place, at_another_address},
 }

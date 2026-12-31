@@ -564,11 +564,20 @@ pub(crate) struct Driver {
 
 impl Driver {
     /// Start `binary`, and do not return until it says where it is answering.
-    pub(crate) async fn new(engine: Engine, binary: &Path, deadline: Instant) -> Result<Self> {
+    /// With `bidi`, its sessions may be asked for a WebDriver BiDi connection.
+    pub(crate) async fn new(
+        engine: Engine,
+        binary: &Path,
+        bidi: bool,
+        deadline: Instant,
+    ) -> Result<Self> {
         use tokio::process::Command;
 
         let mut command = Command::new(binary);
         command.args(engine.port_args());
+        if bidi {
+            command.args(engine.bidi_args());
+        }
         Self::start_until_it_keeps_a_port(engine, &mut command, deadline).await
     }
 
@@ -813,6 +822,16 @@ impl Engine {
         match self {
             Engine::Firefox => &["--port", "0"],
             Engine::Chrome => &["--port=0"],
+        }
+    }
+
+    /// How this engine's driver is told to serve WebDriver BiDi on a port of its
+    /// own choosing. geckodriver otherwise gives every Firefox port 9222, which
+    /// only one of them gets; chromedriver serves it on the port it has.
+    fn bidi_args(self) -> &'static [&'static str] {
+        match self {
+            Engine::Firefox => &["--websocket-port", "0"],
+            Engine::Chrome => &[],
         }
     }
 

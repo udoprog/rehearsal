@@ -21,6 +21,7 @@ use crate::actions::actions;
 use crate::driver::{self, Driver, QUIT_TIMEOUT, STARTUP_TIMEOUT, with_cleanup};
 use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
 use crate::stage::{Forward, HISTORY_LIMIT};
+use crate::test_driver::viewport::{self, Viewport};
 use crate::timings::{Phase, phase};
 use crate::{Engine, Fixture, TestDriver};
 
@@ -94,6 +95,9 @@ pub(crate) struct Browser {
     /// Whether the page the last test left is ready to show the application
     /// again, for the next [`Browser::reset`].
     cleared: bool,
+    /// What went wrong between tests without failing one, for [`run_one`] to
+    /// hand on.
+    warnings: Vec<anyhow::Error>,
     /// [`driver::oom_kills`] when the browser opened.
     pub(crate) oom_kills: Option<u64>,
     /// Its slot in the machine-wide budget, given back once everything above
@@ -107,6 +111,11 @@ impl Browser {
     /// It first takes a slot in the machine-wide budget, if the run has one,
     /// and the startup deadline only starts once it has.
     pub(crate) async fn open() -> Result<Self> {
+        Self::open_as(crate::harness::staged()).await
+    }
+
+    /// [`Browser::open`], for a suite that is `staged` or is not.
+    async fn open_as(staged: bool) -> Result<Self> {
         let slot = match crate::harness::budget() {
             Some(budget) => Some(phase(Phase::BrowserSlot, budget.acquire()).await?),
             None => None,
@@ -114,14 +123,26 @@ impl Browser {
         let engine = crate::harness::engine();
         let binary = crate::harness::driver(engine)?;
         let deadline = time::Instant::now() + STARTUP_TIMEOUT;
-        let caps = engine.capabilities(crate::harness::headed())?;
-        let webdriver = phase(Phase::DriverSpawn, Driver::new(engine, &binary, deadline)).await?;
+        let mut caps = engine.capabilities(crate::harness::headed())?;
+
+        // Only these suites have a use for it, and it makes Chrome take some
+        // 50 ms longer to open.
+        if staged {
+            ask_for_bidi(&mut caps)?;
+        }
+
+        let webdriver = phase(
+            Phase::DriverSpawn,
+            Driver::new(engine, &binary, staged, deadline),
+        )
+        .await?;
         let mut browser = phase(
             Phase::SessionCreate,
             Self::connect(webdriver, caps, deadline),
         )
         .await?;
         browser.slot = slot;
+        browser.staged = staged;
         Ok(browser)
     }
 
@@ -180,11 +201,28 @@ impl Browser {
         let url = format!("http://{}", webdriver.address);
         let connected = webdriver
             .during(deadline, "startup", async {
-                Ok(WebDriver::new(&url, caps).await?)
+                if !caps.contains_key(BIDI) {
+                    return Ok((WebDriver::new(&url, caps).await?, None));
+                }
+
+                match WebDriver::new(&url, caps.clone()).await {
+                    Ok(driver) => {
+                        let viewport = Viewport::connect(&driver).await;
+                        Ok((driver, viewport))
+                    }
+                    Err(error) if refused(&error) => {
+                        caps.remove(BIDI);
+                        caps.remove(DIALOGS);
+                        let driver = WebDriver::new(&url, caps).await?;
+                        viewport::unavailable(error);
+                        Ok((driver, None))
+                    }
+                    Err(error) => Err(error.into()),
+                }
             })
             .await;
-        let driver = match connected {
-            Ok(driver) => driver,
+        let (driver, viewport) = match connected {
+            Ok(connected) => connected,
             Err(error) => return Err(with_cleanup(error, webdriver.terminate().await)),
         };
 
@@ -193,8 +231,9 @@ impl Browser {
             oom_kills: driver::oom_kills(),
             slot: None,
             tab: None,
-            staged: crate::harness::staged(),
+            staged: false,
             cleared: false,
+            warnings: Vec::new(),
             driver: TestDriver {
                 inner: driver,
                 wait_timeout: WAIT_TIMEOUT,
@@ -204,6 +243,7 @@ impl Browser {
                 threw_before: Mutex::default(),
                 holding: Holding::default(),
                 forward: None,
+                viewport,
                 downloads,
             },
         })
@@ -222,6 +262,9 @@ impl Browser {
     async fn clear_session(&self) -> Result<WindowHandle> {
         let driver = &self.driver.inner;
         let windows = driver.windows().await?;
+        let current = unless_closed(driver.window().await)?;
+        self.dismiss_every_dialog(&windows, current.as_ref())
+            .await?;
 
         let kept = self
             .tab
@@ -233,7 +276,7 @@ impl Browser {
 
         // Firefox keeps what is held apart for every window, so it is let go of
         // in the one the test ended in as well as in the one kept.
-        if let Some(current) = unless_closed(driver.window().await)?
+        if let Some(current) = current
             && current != kept
         {
             // A popup may close itself on hearing it.
@@ -263,33 +306,200 @@ impl Browser {
 
         if self.driver.holding.take() {
             actions(driver).release().perform().await?;
-            self.dismiss_dialog().await?;
+            self.dismiss_dialogs().await?;
         }
 
         actions(driver).reset_actions().await?;
-        self.dismiss_dialog().await
+        self.dismiss_dialogs().await
     }
 
-    /// Dismiss the dialog a page may have raised on hearing the input let go,
-    /// which would fail the next command.
-    async fn dismiss_dialog(&self) -> WebDriverResult<()> {
-        match self.driver.inner.dismiss_alert().await {
-            Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchAlert(..)) => {
-                Ok(())
-            }
-            dismissed => dismissed,
+    /// Dismiss what the last test left open in any of `windows`, ahead of
+    /// anything else done to one: a dialog fails most commands for as long as
+    /// it is open. The driver is left in the `current` window, if there is one.
+    async fn dismiss_every_dialog(
+        &self,
+        windows: &[WindowHandle],
+        current: Option<&WindowHandle>,
+    ) -> WebDriverResult<()> {
+        let driver = &self.driver.inner;
+
+        if current.is_some() {
+            unless_closed(self.dismiss_dialogs().await)?;
         }
+
+        let mut moved = false;
+
+        for window in windows {
+            if Some(window) == current {
+                continue;
+            }
+
+            moved = true;
+
+            if unless_closed(driver.switch_to_window(window.clone()).await)?.is_some() {
+                unless_closed(self.dismiss_dialogs().await)?;
+            }
+        }
+
+        if moved && let Some(current) = current {
+            unless_closed(driver.switch_to_window(current.clone()).await)?;
+        }
+
+        Ok(())
+    }
+
+    /// Dismiss the dialog the current window has open, if any, and those its
+    /// page opens in turn on being answered.
+    async fn dismiss_dialogs(&self) -> WebDriverResult<()> {
+        let driver = &self.driver.inner;
+        let mut dismissed = 0;
+
+        loop {
+            match driver.dismiss_alert().await {
+                Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchAlert(..)) => {
+                    return Ok(());
+                }
+                answer => answer?,
+            }
+
+            dismissed += 1;
+
+            // Answered only once the page is done with what it was doing, which
+            // may have been to open another.
+            let answer = match driver.enter_default_frame().await {
+                Ok(()) => driver.execute("return null;", Vec::new()).await.map(drop),
+                Err(error) => Err(error),
+            };
+
+            // Whatever it failed with, as Firefox says something else of a command
+            // that a dialog opens in the middle of. Dismissing the next fails
+            // where the window or the browser is at fault.
+            match answer {
+                Err(_) if dismissed < DIALOG_LIMIT => {}
+                answer => answer?,
+            }
+        }
+    }
+
+    /// `error`, naming the dialog it came of, or as `Err` where it came of none.
+    ///
+    /// Firefox says something else of a command that a dialog opens in the
+    /// middle of, so the page's next one is looked for as well.
+    async fn blame_dialog(&self, error: anyhow::Error) -> Result<anyhow::Error> {
+        let named = error
+            .chain()
+            .filter_map(|error| error.downcast_ref::<WebDriverError>())
+            .any(|error| {
+                matches!(
+                    error.as_inner(),
+                    WebDriverErrorInner::UnexpectedAlertOpen(..)
+                )
+            });
+
+        if named {
+            return Ok(error);
+        }
+
+        let until = time::Instant::now() + NEXT_DIALOG;
+
+        loop {
+            match self.driver.inner.get_alert_text().await {
+                Ok(text) => return Ok(error.context(format!("a dialog says {text:?}"))),
+                Err(answer)
+                    if matches!(answer.as_inner(), WebDriverErrorInner::NoSuchAlert(..))
+                        && time::Instant::now() < until => {}
+                Err(_) => return Err(error),
+            }
+
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Leave every window for a fresh tab, where `error` came of a page that
+    /// opens dialogs without end, as from a repeating timer. Any other `error`
+    /// is returned, as is one from a browser without WebDriver BiDi, where a
+    /// dialog keeps its window from being closed.
+    async fn abandon_windows(&mut self, error: anyhow::Error) -> Result<()> {
+        let Some(viewport) = &self.driver.viewport else {
+            return Err(error);
+        };
+
+        let error = self.blame_dialog(error).await?.context(
+            "the page the last test left goes on opening dialogs, so its window was closed",
+        );
+
+        let driver = &self.driver.inner;
+
+        // A page that never pauses may keep the fresh tab from answering too.
+        let left = time::timeout(ABANDON_TIMEOUT, async {
+            let windows = driver.windows().await?;
+            let fresh = viewport.open_tab().await?;
+            driver.switch_to_window(fresh.clone()).await?;
+
+            for window in &windows {
+                viewport.close_tab(window).await?;
+            }
+
+            // Chrome keeps what is held for the whole session.
+            self.driver.holding.take();
+            actions(driver).reset_actions().await?;
+            anyhow::Ok(fresh)
+        })
+        .await;
+
+        let Ok(left) = left else {
+            return Err(error.context("the browser did not answer once it was closed"));
+        };
+
+        self.tab = Some(left?);
+        viewport.forget_all();
+        self.warnings.push(error);
+        Ok(())
     }
 
     /// Ready the page the last test left for [`Fixture::recycle`]. Returns
     /// `false` where the test closed its tab, so there is no page to recycle.
+    /// The page has its ordinary size again by then.
     ///
     /// The last test's state is cleared here rather than after the hook, which
     /// may itself start what the next test needs, such as the error watch.
-    async fn keep_page(&self) -> Result<bool> {
+    async fn keep_page(&mut self) -> Result<bool> {
         self.clear_state();
-        let kept = self.clear_session().await?;
-        Ok(self.tab.as_ref() == Some(&kept))
+
+        let kept = async {
+            let kept = self.clear_session().await?;
+            self.driver.unsize_page().await?;
+            Ok(kept)
+        }
+        .await;
+
+        match kept {
+            Err(error) => {
+                self.abandon_windows(error).await?;
+                Ok(false)
+            }
+            Ok(kept) => Ok(self.tab.as_ref() == Some(&kept)),
+        }
+    }
+
+    /// Put the browser on a fresh tab, and close every other window.
+    async fn change_tab(&mut self) -> Result<()> {
+        // Input is let go of on the old page, so that the fresh one hears
+        // nothing of it.
+        let old = self.clear_session().await?;
+        let driver = &self.driver.inner;
+        let fresh = driver.new_tab().await?;
+        driver.switch_to_window(fresh.clone()).await?;
+        driver.switch_to_window(old).await?;
+        driver.close_window().await?;
+        driver.switch_to_window(fresh.clone()).await?;
+        self.tab = Some(fresh);
+
+        if let Some(viewport) = &self.driver.viewport {
+            viewport.forget_all();
+        }
+
+        Ok(())
     }
 
     /// Take the application of the last test down in the page it is in, while
@@ -398,15 +608,10 @@ impl Browser {
     async fn load<F: Fixture>(&mut self, fixture: &mut F) -> Result<()> {
         self.clear_state();
         phase(Phase::TabReset, async {
-            // Input is let go of on the old page, so that the fresh one hears
-            // nothing of it.
-            let old = self.clear_session().await?;
-            let fresh = self.driver.inner.new_tab().await?;
-            self.driver.inner.switch_to_window(fresh.clone()).await?;
-            self.driver.inner.switch_to_window(old).await?;
-            self.driver.inner.close_window().await?;
-            self.driver.inner.switch_to_window(fresh.clone()).await?;
-            self.tab = Some(fresh);
+            if let Err(error) = self.change_tab().await {
+                self.abandon_windows(error).await?;
+            }
+
             // Only now that the page is gone, so that it cannot start another
             // download into the emptied directory.
             empty_dir(self.driver.downloads.path())?;
@@ -512,6 +717,42 @@ fn unless_closed<T>(answer: WebDriverResult<T>) -> WebDriverResult<Option<T>> {
         Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchWindow(..)) => Ok(None),
         answer => answer.map(Some),
     }
+}
+
+/// The capability asking for a WebDriver BiDi connection.
+const BIDI: &str = "webSocketUrl";
+
+/// The capability saying what becomes of a dialog that a command finds open.
+const DIALOGS: &str = "unhandledPromptBehavior";
+
+/// How many dialogs in a row are dismissed for a page that opens another each
+/// time.
+const DIALOG_LIMIT: usize = 20;
+
+/// How long leaving the window of such a page may take.
+const ABANDON_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the next dialog of a page that opens them by itself is looked for,
+/// once a command to it has failed.
+const NEXT_DIALOG: Duration = Duration::from_millis(100);
+
+/// Ask for a session with a WebDriver BiDi connection.
+///
+/// With one, a browser closes every dialog as it opens, before a test can
+/// answer it, unless told to leave them alone.
+pub(crate) fn ask_for_bidi(caps: &mut Capabilities) -> Result<()> {
+    caps.set(BIDI, true)?;
+    caps.set(DIALOGS, "ignore")?;
+    Ok(())
+}
+
+/// Whether the driver would not open a session as asked, which one that does
+/// not know [`BIDI`] says.
+fn refused(error: &WebDriverError) -> bool {
+    matches!(
+        error.as_inner(),
+        WebDriverErrorInner::SessionNotCreated(..) | WebDriverErrorInner::InvalidArgument(..)
+    )
 }
 
 /// The window every test starts with; see [`Browser::reset`].
@@ -693,6 +934,7 @@ pub(crate) async fn run_one<F: Fixture>(
             Ok((kept, recycled))
         })
         .await;
+        warnings.append(&mut browser.warnings);
 
         match recycled {
             Ok((_, true)) => {
@@ -758,6 +1000,7 @@ pub(crate) async fn run_one<F: Fixture>(
     } else {
         browser.reset(&mut fixture).await
     };
+    warnings.append(&mut browser.warnings);
 
     let result = match prepared {
         Ok(kept) => {
@@ -915,6 +1158,7 @@ mod browser_tests {
 
     use anyhow::{Context, Result, ensure};
     use thirtyfour::Key;
+    use thirtyfour::error::WebDriverErrorInner;
 
     use super::{Browser, empty_dir, gone, remove, run_one, write_chain};
     use crate::{Fixture, TestDriver};
@@ -998,6 +1242,12 @@ mod browser_tests {
         Browser::open().await
     }
 
+    /// The same, as a staged suite has it.
+    async fn open_staged() -> Result<Browser> {
+        crate::harness::settle_engine()?;
+        Browser::open_as(true).await
+    }
+
     async fn close(browser: Browser, result: Result<()>) -> Result<()> {
         match (result, browser.close().await) {
             (Ok(()), Ok(_)) => Ok(()),
@@ -1035,24 +1285,30 @@ mod browser_tests {
     #[tokio::test]
     #[ignore = "requires a real WebDriver"]
     async fn a_dialog_raised_by_letting_go_is_dismissed() -> Result<()> {
-        let mut browser = open().await?;
+        crate::harness::settle_engine()?;
 
-        let result = async {
-            browser.reset(&mut Page(INPUT)).await?;
-            eval(
-                &browser.driver,
-                "for (const kind of ['pointerup', 'keyup']) \
-                     document.addEventListener(kind, () => confirm(kind));",
-            )
-            .await?;
-            leave_input_and_window(&browser.driver).await?;
+        for staged in [false, true] {
+            let mut browser = Browser::open_as(staged).await?;
 
-            browser.reset(&mut Page(INPUT)).await?;
-            ensure_nothing_left(&browser.driver).await
+            let result = async {
+                browser.reset(&mut Page(INPUT)).await?;
+                eval(
+                    &browser.driver,
+                    "for (const kind of ['pointerup', 'keyup']) \
+                         document.addEventListener(kind, () => confirm(kind));",
+                )
+                .await?;
+                leave_input_and_window(&browser.driver).await?;
+
+                browser.reset(&mut Page(INPUT)).await?;
+                ensure_nothing_left(&browser.driver).await
+            }
+            .await;
+
+            close(browser, result).await?;
         }
-        .await;
 
-        close(browser, result).await
+        Ok(())
     }
 
     /// A popup that closes itself when the input held in it is let go of is
@@ -1086,6 +1342,402 @@ mod browser_tests {
 
             browser.reset(&mut Page(INPUT)).await?;
             ensure_nothing_left(&browser.driver).await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A page with a corner to press and a box to drag, noting its sizes, its
+    /// media query and where the pointer went.
+    const SIZED: &str = "data:text/html,<style>\
+        body { margin: 0; }\
+        button { position: fixed; right: 0; bottom: 0; width: 60px; height: 40px; }\
+        div { position: absolute; left: 300px; top: 700px; width: 40px; height: 40px; }\
+        </style><button id='corner'></button><div id='box'></div><script>\
+        window.heard = [];\
+        addEventListener('resize', () => heard.push(innerWidth));\
+        matchMedia('(max-width: 499px)').addEventListener('change', e => heard.push(e.matches));\
+        for (const kind of ['click', 'pointerdown', 'pointerup'])\
+            document.addEventListener(kind, e => { window[kind] = [e.target.id, e.clientX, e.clientY]; });\
+        </script>";
+
+    /// What `SIZED` heard since this was last asked, and its size.
+    async fn heard_and_size(driver: &TestDriver) -> Result<serde_json::Value> {
+        let script = "const page = window.wrappedJSObject ?? window; \
+             return [page.heard.splice(0), window.innerWidth, window.innerHeight];";
+        eval(driver, script).await
+    }
+
+    /// The page is sized where it is, and what is done to it lands where it
+    /// should.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_is_sized_without_a_frame() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            browser.reset(&mut Page(SIZED)).await?;
+            let driver = &browser.driver;
+            let ordinary = heard_and_size(driver).await?;
+            let last = |kind: &str| format!("return (window.wrappedJSObject ?? window)['{kind}'];");
+
+            // Chrome tells the page only some time after it has answered.
+            for _ in 0..10 {
+                driver.in_frame(390, 844).await?;
+                let phone = heard_and_size(driver).await?;
+                ensure!(
+                    phone == serde_json::json!([[390, true], 390, 844]),
+                    "{phone}"
+                );
+
+                driver.leave_frame().await?;
+                let back = heard_and_size(driver).await?;
+                let expected = serde_json::json!([[ordinary[1], false], ordinary[1], ordinary[2]]);
+                ensure!(back == expected, "{back}, not {expected}");
+            }
+
+            ensure!(driver.leave_frame().await.is_err(), "left it twice");
+
+            driver.in_frame(390, 844).await?;
+            driver.press_nth("#corner", 0).await?;
+            let click = eval(driver, &last("click")).await?;
+            ensure!(click == serde_json::json!(["corner", 360, 824]), "{click}");
+
+            driver.find_one_by("#box").await?.drag_by(-100, 50).await?;
+            let down = eval(driver, &last("pointerdown")).await?;
+            ensure!(down == serde_json::json!(["box", 320, 720]), "{down}");
+            driver.release_all_input().await?;
+            let up = eval(driver, &last("pointerup")).await?;
+            ensure!(up == serde_json::json!(["", 220, 770]), "{up}");
+
+            let ratio = eval(driver, "return window.devicePixelRatio;").await?;
+            let ratio = ratio.as_f64().context("a ratio")?;
+            let png = driver.screenshot_png().await?;
+            let side = |at: usize| -> Result<f64> {
+                let bytes = png.get(at..at + 4).context("a PNG")?;
+                Ok(f64::from(u32::from_be_bytes(bytes.try_into()?)))
+            };
+            let shown = (side(16)?, side(20)?);
+            ensure!(
+                shown == (390.0 * ratio, 844.0 * ratio),
+                "it shows {shown:?}"
+            );
+
+            // The window is sized behind the page, and shows once it is left.
+            driver.set_window_size(1200, 900).await?;
+            let phone = heard_and_size(driver).await?;
+            ensure!(phone[1] == 390 && phone[2] == 844, "{phone}");
+            driver.leave_frame().await?;
+            let back = heard_and_size(driver).await?;
+            ensure!(back[1] == 1200, "{back}");
+            Ok(())
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// Whether the page is kept for the next test or the one before failed.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn the_next_test_starts_at_the_ordinary_size() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            let mut fixture = None;
+
+            for fails in [false, true, true] {
+                let start: crate::harness::Start<Page> = match fails {
+                    false => |driver, _| {
+                        Box::pin(async move {
+                            let size = heard_and_size(driver).await?;
+                            ensure!(size[1] == 1600, "it starts at {size}");
+                            driver.in_frame(390, 844).await
+                        })
+                    },
+                    true => |driver, _| {
+                        Box::pin(async move {
+                            let size = heard_and_size(driver).await?;
+                            ensure!(size[1] == 1600, "it starts at {size}");
+                            driver.in_frame(390, 844).await?;
+                            anyhow::bail!("failed as meant")
+                        })
+                    },
+                };
+
+                let ran = run_one::<Page>(&mut browser, fixture.take(), start, SIZED, None).await;
+                ensure!(ran.warnings.is_empty(), "{:?}", ran.warnings);
+
+                match ran.result {
+                    Ok(()) => ensure!(!fails, "it did not fail"),
+                    Err(error) => {
+                        let said = format!("{error:#}");
+                        ensure!(fails && said.contains("failed as meant"), "{said}");
+                    }
+                }
+
+                fixture = ran.fixture;
+            }
+
+            Ok(())
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A page noting what it is told, with buttons whose dialogs open from a
+    /// timer, as they would otherwise hold up the click.
+    const ASKING: &str = "data:text/html,<p id='pad'>pad</p><p id='told'></p>\
+        <button id='ask' onclick='setTimeout(ask)'></button>\
+        <button id='twice' onclick='setTimeout(() => { ask(); ask(); })'></button>\
+        <script>\
+        function ask() { told.textContent += confirm('Really?') + ' '; }\
+        </script>";
+
+    /// Press what opens a dialog, and wait for it.
+    async fn ask(driver: &TestDriver, button: &str) -> Result<()> {
+        driver.press_nth(button, 0).await?;
+        asked(driver).await
+    }
+
+    async fn asked(driver: &TestDriver) -> Result<()> {
+        driver
+            .wait_until("a dialog", async || {
+                match driver.inner.get_alert_text().await {
+                    Ok(text) => Ok(text == "Really?"),
+                    Err(error)
+                        if matches!(error.as_inner(), WebDriverErrorInner::NoSuchAlert(..)) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            })
+            .await
+    }
+
+    /// A staged suite's browser leaves a dialog for the test to answer, and one
+    /// nobody expected fails the test in the words it had.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_dialog_is_the_tests_to_answer() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            browser.reset(&mut Page(ASKING)).await?;
+            let driver = &browser.driver;
+            ensure!(driver.viewport.is_some(), "pages are not sized over BiDi");
+
+            ask(driver, "#ask").await?;
+            driver.inner.accept_alert().await?;
+            driver.wait_text("#told", "true").await?;
+
+            ask(driver, "#ask").await?;
+
+            for _ in 0..2 {
+                let Err(error) = driver.wait_text("#told", "true").await else {
+                    anyhow::bail!("the dialog did not fail the test");
+                };
+                let said = format!("{error:#}");
+                ensure!(said.contains("Really?"), "{said}");
+            }
+
+            driver.inner.dismiss_alert().await?;
+            driver.wait_text("#told", "true false").await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// Whether the test passed or failed, and in whichever window it was left.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_dialog_left_open_does_not_fail_the_next_test() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            // The first page is not a kept one, which a test only passes on
+            // with no dialog open.
+            let first = run_one::<Page>(
+                &mut browser,
+                None,
+                |_, _| Box::pin(async move { Ok(()) }),
+                ASKING,
+                None,
+            )
+            .await;
+            first.result?;
+            let mut fixture = first.fixture;
+
+            let left: [(&str, crate::harness::Start<Page>); 5] = [
+                ("one", |driver, _| {
+                    Box::pin(async move { ask(driver, "#ask").await })
+                }),
+                ("two in a row", |driver, _| {
+                    Box::pin(async move {
+                        driver.wait_text("#told", "false").await?;
+                        ask(driver, "#twice").await
+                    })
+                }),
+                ("one behind another window", |driver, _| {
+                    Box::pin(async move {
+                        driver.wait_text("#told", "false false false").await?;
+                        let page = driver.inner.window().await?;
+                        let other = driver.inner.new_tab().await?;
+                        ask(driver, "#ask").await?;
+                        driver.inner.switch_to_window(other).await?;
+                        ensure!(driver.inner.window().await? != page);
+                        Ok(())
+                    })
+                }),
+                ("one in another window", |driver, fixture| {
+                    Box::pin(async move {
+                        let page = driver.inner.window().await?;
+                        let other = driver.inner.new_tab().await?;
+                        driver.inner.switch_to_window(other).await?;
+                        driver.inner.goto(fixture.0).await?;
+                        ask(driver, "#ask").await?;
+                        driver.inner.switch_to_window(page).await?;
+                        Ok(())
+                    })
+                }),
+                ("one, failing", |driver, _| {
+                    Box::pin(async move {
+                        ask(driver, "#ask").await?;
+                        anyhow::bail!("failed as meant")
+                    })
+                }),
+            ];
+
+            for (what, start) in left {
+                let ran = run_one::<Page>(&mut browser, fixture.take(), start, ASKING, None).await;
+                ensure!(ran.warnings.is_empty(), "{what}: {:?}", ran.warnings);
+
+                if let Err(error) = ran.result {
+                    let said = format!("{error:#}");
+                    ensure!(
+                        what == "one, failing" && said.contains("failed as meant"),
+                        "{what}: {said}"
+                    );
+                }
+
+                fixture = ran.fixture;
+            }
+
+            ensure!(fixture.is_none(), "the last one did not fail");
+
+            let last = run_one::<Page>(
+                &mut browser,
+                None,
+                |driver, _| {
+                    Box::pin(async move {
+                        let windows = driver.inner.windows().await?.len();
+                        ensure!(windows == 1, "{windows} windows open");
+                        driver.wait_text("#told", "").await
+                    })
+                },
+                ASKING,
+                None,
+            )
+            .await;
+            last.result
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A page that never stops asking is let go of with a warning, whether the
+    /// test that left it passed or failed.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_opening_dialogs_without_end_is_abandoned() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            // Its first test only passes with no dialog open; see above.
+            let first = run_one::<Page>(
+                &mut browser,
+                None,
+                |_, _| Box::pin(async move { Ok(()) }),
+                ASKING,
+                None,
+            )
+            .await;
+            first.result?;
+
+            let fast = run_one::<Page>(
+                &mut browser,
+                first.fixture,
+                |driver, _| {
+                    Box::pin(async move {
+                        eval(
+                            driver,
+                            "setTimeout(() => setInterval(() => confirm('Really?'), 1), 50);",
+                        )
+                        .await?;
+                        asked(driver).await
+                    })
+                },
+                ASKING,
+                None,
+            )
+            .await;
+            fast.result?;
+
+            let slower = run_one::<Page>(
+                &mut browser,
+                fast.fixture,
+                |driver, _| {
+                    Box::pin(async move {
+                        eval(
+                            driver,
+                            "setTimeout(() => setInterval(() => confirm('Really?'), 20), 50);",
+                        )
+                        .await?;
+                        asked(driver).await?;
+                        anyhow::bail!("failed as meant")
+                    })
+                },
+                ASKING,
+                None,
+            )
+            .await;
+            let error = slower.result.err().context("it did not fail")?;
+            let said = format!("{error:#}");
+            ensure!(said.contains("failed as meant"), "{said}");
+
+            let last = run_one::<Page>(
+                &mut browser,
+                None,
+                |driver, _| {
+                    Box::pin(async move {
+                        let windows = driver.inner.windows().await?.len();
+                        ensure!(windows == 1, "{windows} windows open");
+                        driver.wait_text("#pad", "pad").await
+                    })
+                },
+                ASKING,
+                None,
+            )
+            .await;
+            last.result?;
+
+            for warnings in [slower.warnings, last.warnings] {
+                let [warning] = warnings.as_slice() else {
+                    anyhow::bail!("not one warning: {warnings:?}");
+                };
+                let said = format!("{warning:#}");
+                ensure!(
+                    said.contains("goes on opening dialogs") && said.contains("Really?"),
+                    "{said}"
+                );
+            }
+
+            Ok(())
         }
         .await;
 
@@ -1571,8 +2223,7 @@ mod browser_tests {
             Ok(())
         }
 
-        let mut browser = open().await?;
-        browser.staged = true;
+        let mut browser = open_staged().await?;
 
         let result = async {
             let mut fixture = Staged::start(()).await?;

@@ -453,6 +453,16 @@ impl Config {
     /// to the page. A fixture that is not plain HTTP on this machine has its
     /// pages loaded from where it is.
     ///
+    /// [`TestDriver::in_frame`] sizes the page where it is, where the browser
+    /// can, instead of opening it again in a frame.
+    ///
+    /// **An `alert`, `confirm` or `prompt` stays open until the test answers
+    /// it**, through [`TestDriver::webdriver`]. Until then nearly every command
+    /// fails with what the dialog says, where in other suites the first to fail
+    /// also dismisses it. One still open as a test ends is dismissed before the
+    /// next, and the window of a page that goes on opening them is closed, with
+    /// a warning.
+    ///
     /// [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023
     pub fn staged(mut self) -> Self {
         self.staged = true;

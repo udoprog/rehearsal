@@ -37,10 +37,25 @@ impl TestDriver {
         Ok(clock)
     }
 
-    /// Resize the browser window.
+    /// Resize the browser window. After [`Self::in_frame`] the page keeps the
+    /// size it was given there.
     pub async fn set_window_size(&self, width: u32, height: u32) -> Result<()> {
         tracing::trace!(width, height, "Sizing the window");
+
+        // Chrome ignores the window's new size for a page with one of its own,
+        // even once the page is to have the window's again.
+        let sized = self.page_sized().await?;
+
+        if sized.is_some() {
+            self.unsize_page().await?;
+        }
+
         self.inner.set_window_rect(0, 0, width, height).await?;
+
+        if let Some((width, height)) = sized {
+            self.size_page(width, height).await?;
+        }
+
         Ok(())
     }
 
@@ -129,9 +144,16 @@ impl TestDriver {
 
     /// Go to `url`, in the page the browser is in where it has a stage and
     /// nothing is left on it, and by loading it otherwise. A test watching for
-    /// errors goes on watching.
+    /// errors goes on watching. This leaves the frame [`Self::in_frame`]
+    /// entered.
     pub async fn go(&self, url: &str) -> Result<()> {
         tracing::trace!(url, "Going");
+        self.unsize_page().await?;
+        self.go_as_sized(url).await
+    }
+
+    /// [`Self::go`], leaving the page the size it is.
+    async fn go_as_sized(&self, url: &str) -> Result<()> {
         self.keep_errors().await?;
 
         let url = self.address(url);
@@ -384,6 +406,14 @@ impl TestDriver {
     /// opened again. [`Self::screenshot_png`] and [`Self::snapshot`] take the
     /// frame alone while the driver is in it.
     ///
+    /// **Where the suite is [staged](crate::Config::staged), the page stays
+    /// where it is and is itself given the size**, over WebDriver BiDi. It
+    /// hears a `resize`, as it would on a phone being turned, and keeps what it
+    /// had. [`Self::reload`] opens it again at that size, for a test of how it
+    /// starts there. There is no frame to enter then, and the window keeps its
+    /// own size. The frame is still used where the browser cannot do this,
+    /// which the run says once.
+    ///
     /// ```no_run
     /// # async fn phone(driver: &rehearsal::TestDriver) -> anyhow::Result<()> {
     /// let (width, height) = rehearsal::TestDriver::PHONE;
@@ -399,8 +429,15 @@ impl TestDriver {
     /// [`Self::in_frame`] showing `path`, resolved against the page this test
     /// is on, in place of that page. It must stay on the page's origin, since
     /// a frame on another one could not be read from the window that hosts it.
+    ///
+    /// Where the suite is [staged](crate::Config::staged), the page is sized as
+    /// by [`Self::in_frame`] and then goes to `path` as by [`Self::go`].
     pub async fn in_frame_at(&self, path: &str, width: u32, height: u32) -> Result<()> {
         tracing::trace!(path, width, height, "Opening the page in a frame");
+
+        if path.is_empty() && self.size_page(width, height).await? {
+            return Ok(());
+        }
 
         let resolved = self
             .inner
@@ -417,6 +454,10 @@ impl TestDriver {
         let Some(url) = resolved.json().as_str().map(str::to_owned) else {
             bail!("{path:?} is not on the origin of the page the frame would be opened from");
         };
+
+        if self.size_page(width, height).await? {
+            return self.go_as_sized(&url).await;
+        }
 
         self.inner.enter_default_frame().await?;
         self.fit_window(width, height).await?;
@@ -486,8 +527,15 @@ impl TestDriver {
     /// [`Self::in_frame`] grew it to. A test watching for errors goes on
     /// watching the page. Fails, leaving the driver where it is, if it is not
     /// in such a frame.
+    ///
+    /// Where [`Self::in_frame`] sized the page instead, it is given the size of
+    /// the window again, and is not opened again.
     pub async fn leave_frame(&self) -> Result<()> {
         tracing::trace!("Leaving the frame");
+
+        if self.unsize_page().await? {
+            return Ok(());
+        }
 
         ensure!(
             self.in_marked_frame().await?,
