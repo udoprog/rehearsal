@@ -330,6 +330,9 @@ pub trait Fixture: Sized + 'static {
     ///
     /// Not called on a fixture [recycled](Fixture::recycle): its page is kept
     /// and nothing is navigated.
+    ///
+    /// May be called a second time for the same test: when a page kept from the
+    /// test before turns out to be stuck, a fresh one is loaded in its place.
     fn prepare(&mut self, _driver: &mut TestDriver) -> impl Future<Output = Result<()>> {
         async { Ok(()) }
     }

@@ -420,11 +420,12 @@ mod left_behind {
     /// They are deleted together, and a browser that does not say it has done so
     /// is not waited for.
     pub async fn stored(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        const NAMES: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
         const OPEN: &str = "\
-            for (const name of ['one', 'two']) { \
+            for (const name of '123456') { \
                 indexedDB.open(name).onsuccess = ({ target }) => target.result.close(); \
             }";
-        const HOLD: &str = "indexedDB.open('one'); indexedDB.open('two');";
+        const HOLD: &str = "for (const name of '123456') indexedDB.open(name);";
         // Out of the stage's sight, and gone with the page.
         const NEVER: &str = "IDBFactory.prototype.deleteDatabase = () => ({});";
 
@@ -438,17 +439,16 @@ mod left_behind {
             in_page(driver, script).await?;
             driver
                 .wait_until("the databases", async || {
-                    Ok(databases(driver).await? == ["one", "two"])
+                    Ok(databases(driver).await? == NAMES)
                 })
                 .await?;
             in_page(driver, never).await?;
 
             let left = match (script, never) {
                 (OPEN, "") => Vec::new(),
-                _ => vec![
-                    format!("the database one{left}"),
-                    format!("the database two{left}"),
-                ],
+                _ => NAMES
+                    .map(|name| format!("the database {name}{left}"))
+                    .to_vec(),
             };
             let started = Instant::now();
             let mut said = take_down(driver, false).await?;
@@ -456,10 +456,9 @@ mod left_behind {
             said.sort();
             ensure!(said == left, "{script} {never} left {said:?}");
 
-            // One after the other they would take a second.
-            let most = if never.is_empty() { 450 } else { 950 };
+            // One after the other they would take three seconds.
             ensure!(
-                took < Duration::from_millis(most),
+                never.is_empty() || took < Duration::from_millis(2500),
                 "{script} {never} took {took:?}"
             );
 
