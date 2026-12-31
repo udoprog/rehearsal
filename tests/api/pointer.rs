@@ -483,3 +483,85 @@ pub async fn pointer_drag_onto_releases_over_the_target(
     driver.pointer_drag_onto(&pad, &other).await?;
     logged(driver, "up on other").await
 }
+
+/// Two grips noting every step the pointer takes. One is slow to answer each
+/// event, and the other hears moves only from the frame after its press, as an
+/// application that renders its listeners does.
+pub const STEPS: Page = Page {
+    name: "steps",
+    body: r##"
+<style>
+[data-test=slow], [data-test=late] { position: absolute; left: 100px; width: 300px; height: 200px; background: #dbd; touch-action: none; user-select: none; }
+[data-test=slow] { top: 50px; }
+[data-test=late] { top: 300px; }
+</style>
+<div data-test="slow">slow</div>
+<div data-test="late">late</div>
+"##,
+    script: r##"
+const step = (kind, e, node) => {
+    const box = node.getBoundingClientRect();
+    record(`${kind} ${Math.round(e.clientX - box.left - box.width / 2)},${Math.round(e.clientY - box.top - box.height / 2)}`);
+};
+
+const slow = document.querySelector("[data-test=slow]");
+const busy = () => { const until = performance.now() + 40; while (performance.now() < until); };
+slow.addEventListener("pointerdown", e => { step("down", e, slow); busy(); });
+slow.addEventListener("pointermove", e => { if (e.buttons) step("move", e, slow); busy(); });
+slow.addEventListener("pointerup", e => step("up", e, slow));
+
+const late = document.querySelector("[data-test=late]");
+late.addEventListener("pointerdown", e => {
+    step("down", e, late);
+    requestAnimationFrame(() => late.addEventListener("pointermove", e => step("move", e, late)));
+});
+late.addEventListener("pointerup", e => step("up", e, late));
+"##,
+};
+
+pub async fn drag_by_sends_a_slow_page_every_step(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &STEPS).await?;
+
+    let slow = driver.find_one_by("[data-test=slow]").await?;
+    slow.drag_by(60, 20).await?;
+    driver.drop_held().await?;
+
+    for line in ["down 0,0", "move 8,8", "move 60,20", "up 60,20"] {
+        logged(driver, line).await?;
+    }
+    Ok(())
+}
+
+pub async fn drag_by_reaches_a_page_that_listens_a_frame_late(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &STEPS).await?;
+
+    let late = driver.find_one_by("[data-test=late]").await?;
+    late.drag_by(60, 20).await?;
+    logged(driver, "move 60,20").await?;
+    driver.drop_held().await?;
+    logged(driver, "up 60,20").await
+}
+
+pub async fn presses_in_a_row_are_no_double_click(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let pad = driver.find_one_by("[data-test=pad]").await?;
+    pad.click_by(0, 0).await?;
+    pad.click_by(0, 0).await?;
+    pad.extend_click().await?;
+    pad.extend_click().await?;
+    logged_exactly(
+        driver,
+        ["click 0,0", "click 0,0", "click 0,0 ctrl", "click 0,0 ctrl"],
+    )
+    .await
+}

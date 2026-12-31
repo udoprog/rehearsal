@@ -233,6 +233,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
+mod actions;
 mod browser;
 mod budget;
 mod dist;

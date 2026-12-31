@@ -5,26 +5,27 @@ use anyhow::Result;
 use thirtyfour::prelude::*;
 
 use crate::TestDriver;
+use crate::actions::actions;
 
 impl TestDriver {
     /// Press a key with nothing in particular focused, the way a hand does when
     /// it has just opened something with the pointer.
     pub async fn press_key(&self, key: Key) -> Result<()> {
         tracing::trace!(?key, "Pressing a key");
-        self.inner.action_chain().send_keys(key).perform().await?;
+        actions(&self.inner).send_keys(key).perform().await?;
         Ok(())
     }
 
     /// Hold a real WebDriver key across observations, rather than sending a
     /// down/up pair too quickly for an animation frame to show it.
     pub async fn hold_key(&self, key: char) -> Result<()> {
-        self.inner.action_chain().key_down(key).perform().await?;
+        actions(&self.inner).key_down(key).perform().await?;
         Ok(())
     }
 
     /// Let go of a key held with [`Self::hold_key`].
     pub async fn release_key(&self, key: char) -> Result<()> {
-        self.inner.action_chain().key_up(key).perform().await?;
+        actions(&self.inner).key_up(key).perform().await?;
         Ok(())
     }
 

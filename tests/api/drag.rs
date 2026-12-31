@@ -160,3 +160,16 @@ pub async fn native_drag_over_carries_with_the_pointer(
     driver.native_release().await?;
     driver.release_all_input().await
 }
+
+pub async fn drag_by_begins_the_browsers_own_drag(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let card = driver.find_one_by("[data-test=card]").await?;
+    card.drag_by(350, 70).await?;
+    logged(driver, "dragstart card").await?;
+    logged(driver, "dragenter bin").await?;
+    driver.release_all_input().await
+}

@@ -17,6 +17,7 @@ use thirtyfour::error::WebDriverErrorInner;
 use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
+use crate::actions::actions;
 use crate::driver::{self, Driver, QUIT_TIMEOUT, STARTUP_TIMEOUT, with_cleanup};
 use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
 use crate::stage::{Forward, HISTORY_LIMIT};
@@ -261,11 +262,11 @@ impl Browser {
         driver.enter_default_frame().await?;
 
         if self.driver.holding.take() {
-            driver.action_chain().release().perform().await?;
+            actions(driver).release().perform().await?;
             self.dismiss_dialog().await?;
         }
 
-        driver.action_chain().reset_actions().await?;
+        actions(driver).reset_actions().await?;
         self.dismiss_dialog().await
     }
 

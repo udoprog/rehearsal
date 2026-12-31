@@ -65,6 +65,7 @@ const PAGES: &[&Page] = &[
     &navigation::PAGE,
     &pointer::PAGE,
     &pointer::STICKY,
+    &pointer::STEPS,
     &scripts::PAGE,
     &scripts::COLLIDE,
     &scroll::PAGE,
@@ -391,6 +392,9 @@ mod suite {
             release_all_input_lets_go_of_nothing_unheld,
             middle_drag_by_pans_with_the_middle_button,
             pointer_drag_onto_releases_over_the_target,
+            drag_by_sends_a_slow_page_every_step,
+            drag_by_reaches_a_page_that_listens_a_frame_late,
+            presses_in_a_row_are_no_double_click,
         },
         drag::{
             drag_onto_runs_the_whole_html_drag,
@@ -399,6 +403,7 @@ mod suite {
             drag_off_leaves_the_target,
             external_files_drop_onto_a_target,
             native_drag_over_carries_with_the_pointer,
+            drag_by_begins_the_browsers_own_drag,
         },
         files::{
             choose_files_hands_a_page_bytes,

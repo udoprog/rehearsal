@@ -3,3 +3,7 @@ allow-indexing-slicing-in-tests = true
 allow-panic-in-tests = true
 allow-print-in-tests = true
 allow-unwrap-in-tests = true
+
+[[disallowed-methods]]
+path = "thirtyfour::session::handle::SessionHandle::action_chain"
+reason = "every pointer move takes 250 ms: use `crate::actions`"

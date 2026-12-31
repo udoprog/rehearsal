@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 use thirtyfour::By;
 
+use crate::actions::{actions, drag_actions};
 use crate::finding::{OutOfTime, is_intercepted, poll};
 use crate::{IntoBy, TestDriver, TestElement};
 
@@ -10,8 +11,7 @@ impl TestDriver {
     /// Carry one element onto another and let go.
     pub async fn pointer_drag_onto(&self, from: &TestElement, to: &TestElement) -> Result<()> {
         from.inner.scroll_into_view().await?;
-        self.inner
-            .action_chain()
+        drag_actions(&self.inner)
             .move_to_element_center(&from.inner)
             .click_and_hold()
             .move_by_offset(8, 0)
@@ -29,10 +29,10 @@ impl TestDriver {
     /// asks; chromedriver's own release would let it go where it was pressed.
     pub async fn release_all_input(&self) -> Result<()> {
         if self.holding.take() {
-            self.inner.action_chain().release().perform().await?;
+            actions(&self.inner).release().perform().await?;
         }
 
-        self.inner.action_chain().reset_actions().await?;
+        actions(&self.inner).reset_actions().await?;
         Ok(())
     }
 
@@ -76,8 +76,7 @@ impl TestDriver {
     pub async fn move_held(&self, dx: i64, dy: i64) -> Result<()> {
         tracing::trace!(dx, dy, "Carrying a held drag");
 
-        self.inner
-            .action_chain()
+        actions(&self.inner)
             .move_by_offset(dx, dy)
             .perform()
             .await?;
@@ -88,7 +87,7 @@ impl TestDriver {
     /// Let go of whatever [`TestElement::drag_by`] is holding.
     pub async fn drop_held(&self) -> Result<()> {
         tracing::trace!("Releasing a held drag");
-        self.inner.action_chain().release().perform().await?;
+        actions(&self.inner).release().perform().await?;
         self.holding.set(false);
         Ok(())
     }
@@ -110,8 +109,7 @@ impl TestDriver {
     pub async fn drop_held_alt(&self) -> Result<()> {
         tracing::trace!("Releasing a held drag and the alt key with it");
 
-        self.inner
-            .action_chain()
+        actions(&self.inner)
             .release()
             .key_up(thirtyfour::Key::Alt)
             .perform()

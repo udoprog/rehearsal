@@ -3,6 +3,7 @@
 
 use anyhow::{Result, ensure};
 
+use crate::actions::{actions, drag_actions};
 use crate::{TestDriver, TestElement};
 
 impl TestDriver {
@@ -17,8 +18,7 @@ impl TestDriver {
 
         from.inner.scroll_into_view().await?;
 
-        self.inner
-            .action_chain()
+        drag_actions(&self.inner)
             .move_to_element_center(&from.inner)
             .click_and_hold()
             .move_by_offset(4, 0)
@@ -35,8 +35,7 @@ impl TestDriver {
 
     /// Let go of what [`Self::native_drag_over`] is holding, where it is.
     pub async fn native_release(&self) -> Result<()> {
-        self.inner
-            .action_chain()
+        actions(&self.inner)
             .move_by_offset(1, 0)
             .release()
             .perform()

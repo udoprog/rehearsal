@@ -5,6 +5,7 @@ use thirtyfour::common::types::ElementRect;
 use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
+use crate::actions::{actions, drag_actions};
 use crate::finding::common;
 use crate::page_file::{FILE_LIST, encode};
 use crate::{Holding, IntoBy, PageFile, Waiting};
@@ -51,9 +52,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        actions(self.inner.handle())
             .key_down(thirtyfour::Key::Control)
             .click_element(&self.inner)
             .key_up(thirtyfour::Key::Control)
@@ -70,9 +69,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        actions(self.inner.handle())
             .key_down(thirtyfour::Key::Shift)
             .click_element(&self.inner)
             .key_up(thirtyfour::Key::Shift)
@@ -88,9 +85,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        actions(self.inner.handle())
             .move_to_element_center(&self.inner)
             .perform()
             .await?;
@@ -104,9 +99,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        actions(self.inner.handle())
             .double_click_element(&self.inner)
             .perform()
             .await?;
@@ -122,9 +115,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        actions(self.inner.handle())
             .move_to_element_center(&self.inner)
             .move_by_offset(dx, dy)
             .double_click()
@@ -142,9 +133,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        actions(self.inner.handle())
             .move_to_element_center(&self.inner)
             .move_by_offset(dx, dy)
             .click()
@@ -160,9 +149,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        actions(self.inner.handle())
             .context_click_element(&self.inner)
             .perform()
             .await?;
@@ -183,9 +170,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        drag_actions(self.inner.handle())
             .move_to_element_center(&self.inner)
             .click_and_hold()
             .move_by_offset(nx, ny)
@@ -209,9 +194,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        drag_actions(self.inner.handle())
             .move_to_element_center(&self.inner)
             .move_by_offset(at_x, at_y)
             .click_and_hold()
@@ -235,9 +218,7 @@ impl TestElement {
 
         self.inner.scroll_into_view().await?;
 
-        self.inner
-            .handle()
-            .action_chain()
+        drag_actions(self.inner.handle())
             .key_down(thirtyfour::Key::Alt)
             .move_to_element_center(&self.inner)
             .click_and_hold()
