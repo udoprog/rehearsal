@@ -196,8 +196,11 @@ impl TestDriver {
     ///
     /// Where `E2E_MOTION` is set this is an error when the browser disagrees
     /// with it, so a run meant to exercise one preference cannot quietly get
-    /// the other. Set it (Firefox only) to test the browser's own media
-    /// preference rather than a replacement stylesheet.
+    /// the other. Set it to test the browser's own media preference rather than
+    /// a replacement stylesheet. [`Config::reduced_motion`] is only a default:
+    /// where the page disagrees with it, this says what the page does.
+    ///
+    /// [`Config::reduced_motion`]: crate::Config::reduced_motion
     pub async fn reduced_motion(&self) -> Result<bool> {
         let value = self
             .inner

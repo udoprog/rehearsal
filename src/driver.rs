@@ -297,6 +297,13 @@ fn forced_motion() -> Result<Option<bool>> {
     }
 }
 
+/// Whether the browser is to report reduced motion, or `None` for whatever the
+/// machine prefers: what `E2E_MOTION` says where it is set, else reduced where
+/// the suite's [`Config::reduced_motion`](crate::Config::reduced_motion) asks.
+fn motion_from(env: Option<bool>, config: bool) -> Option<bool> {
+    env.or(config.then_some(true))
+}
+
 fn scale_preference(value: &str) -> Result<f64> {
     let scale: f64 = value
         .parse()
@@ -311,7 +318,7 @@ fn scale_preference(value: &str) -> Result<f64> {
 /// The device pixel ratio `E2E_SCALE` asks the browser to report, or `None`
 /// where it says nothing and a session runs at the platform's own ratio --
 /// ordinarily 1, so a high-DPI-specific path is never actually exercised
-/// without this. Unlike `E2E_THEME`/`E2E_MOTION`, both engines answer it:
+/// without this. Unlike `E2E_THEME`, both engines answer it:
 /// Firefox through a preference, Chrome through a launch flag.
 fn forced_scale() -> Result<Option<f64>> {
     match std::env::var("E2E_SCALE") {
@@ -344,7 +351,8 @@ impl Engine {
     /// The capabilities a session is opened with, headless unless asked
     /// otherwise.
     pub fn capabilities(self, headed: bool) -> Result<Capabilities> {
-        self.with_preferences(headed, forced_dark()?, forced_motion()?, forced_scale()?)
+        let motion = motion_from(forced_motion()?, crate::harness::reduced_motion());
+        self.with_preferences(headed, forced_dark()?, motion, forced_scale()?)
     }
 
     fn with_preferences(
@@ -368,6 +376,11 @@ impl Engine {
                 // navigation. The default is 50 ms, which each click that does
                 // not begin one takes in full.
                 prefs.set("marionette.navigate-after-click.timeout", 1)?;
+                // A websocket is otherwise held back by 200 to 400 ms, and
+                // longer after each further failure, where the last one to the
+                // same address ended abnormally, as it often does when a page
+                // is reloaded.
+                prefs.set("network.websocket.delay-failed-reconnects", false)?;
                 for name in FIREFOX_PROCESSES_OFF {
                     prefs.set(name, false)?;
                 }
@@ -394,8 +407,10 @@ impl Engine {
                 if dark.is_some() {
                     bail!("E2E_THEME is a Firefox preference and chrome has no answer for it");
                 }
-                if reduced_motion.is_some() {
-                    bail!("E2E_MOTION is a Firefox preference and chrome has no answer for it");
+                match reduced_motion {
+                    Some(true) => caps.add_arg("--force-prefers-reduced-motion")?,
+                    Some(false) => caps.add_arg("--force-prefers-no-reduced-motion")?,
+                    None => {}
                 }
 
                 if let Some(scale) = scale {
@@ -844,7 +859,7 @@ fn quoted(said: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Engine, motion_preference, scale_preference, theme_preference};
+    use super::{Engine, motion_from, motion_preference, scale_preference, theme_preference};
 
     #[test]
     fn theme_preferences_are_explicit() {
@@ -870,10 +885,6 @@ mod tests {
             let prefs = &caps.get("moz:firefoxOptions").unwrap()["prefs"];
             assert_eq!(prefs["ui.systemUsesDarkTheme"], 1);
             assert_eq!(prefs["ui.prefersReducedMotion"], i64::from(reduced));
-            let error = Engine::Chrome
-                .with_preferences(false, None, Some(reduced), None)
-                .unwrap_err();
-            assert!(error.to_string().contains("E2E_MOTION"));
         }
         let caps = Engine::Firefox
             .with_preferences(false, None, None, None)
@@ -883,11 +894,41 @@ mod tests {
         assert!(prefs.get("ui.prefersReducedMotion").is_none());
         assert_eq!(prefs["dom.ipc.processCount"], 1);
         assert_eq!(prefs["network.process.enabled"], false);
-        assert!(
-            Engine::Chrome
-                .with_preferences(false, None, None, None)
-                .is_ok()
-        );
+        assert_eq!(prefs["network.websocket.delay-failed-reconnects"], false);
+    }
+
+    #[test]
+    fn chrome_is_told_either_motion_preference_and_neither_by_default() {
+        const REDUCE: &str = "--force-prefers-reduced-motion";
+        const NORMAL: &str = "--force-prefers-no-reduced-motion";
+
+        for (motion, expected) in [
+            (Some(true), vec![REDUCE]),
+            (Some(false), vec![NORMAL]),
+            (None, vec![]),
+        ] {
+            let caps = Engine::Chrome
+                .with_preferences(false, None, motion, None)
+                .unwrap();
+            let given = caps.get("goog:chromeOptions").unwrap()["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|arg| arg.as_str())
+                .filter(|arg| [REDUCE, NORMAL].contains(arg))
+                .collect::<Vec<_>>();
+            assert_eq!(given, expected, "{motion:?}");
+        }
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_suite_on_motion() {
+        assert_eq!(motion_from(None, false), None);
+        assert_eq!(motion_from(None, true), Some(true));
+        for config in [false, true] {
+            assert_eq!(motion_from(Some(true), config), Some(true));
+            assert_eq!(motion_from(Some(false), config), Some(false));
+        }
     }
 
     #[test]
@@ -899,8 +940,8 @@ mod tests {
         }
     }
 
-    /// **A forced device pixel ratio reaches both engines**, unlike theme and
-    /// motion, which are Firefox-only preferences.
+    /// **A forced device pixel ratio reaches both engines**, unlike the theme,
+    /// which is a Firefox-only preference.
     #[test]
     fn a_forced_scale_reaches_both_engines() {
         let caps = Engine::Firefox

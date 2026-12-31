@@ -184,12 +184,13 @@
 //! | `E2E_TIMINGS` | As `--timings`. |
 //! | `E2E_DIST` | A frontend that is already built, served in place of building one. |
 //! | `E2E_THEME` | `dark` or `light`, for the colour scheme the browser reports (Firefox). |
-//! | `E2E_MOTION` | `reduce` or `normal`, for the motion preference the browser reports (Firefox). |
+//! | `E2E_MOTION` | `reduce` or `normal`, for the motion preference the browser reports. Overrides [`Config::reduced_motion`]. |
 //! | `E2E_SCALE` | The device pixel ratio the browser reports. |
 //! | `E2E_SHOTS` | Where [`TestDriver::snapshot`] writes; relative to `target/e2e-shots`. |
 //! | `E2E_MAX_BROWSERS` | As `--max-browsers`. Slots are lock files in `$XDG_RUNTIME_DIR/rehearsal`, else `rehearsal-<uid>` in the temporary directory. |
 //!
 //! [`Config::lock_name`]: crate::Config::lock_name
+//! [`Config::reduced_motion`]: crate::Config::reduced_motion
 //! [`Config::sessions_dir`]: crate::Config::sessions_dir
 //! [`Config::timeout`]: crate::Config::timeout
 //! [`dist()`]: crate::dist
@@ -356,6 +357,7 @@ pub struct Config {
     pub(crate) frontend: Frontend,
     pub(crate) frontend_env: Vec<(OsString, OsString)>,
     pub(crate) lock: String,
+    pub(crate) reduced_motion: bool,
     pub(crate) sessions: String,
     pub(crate) staged: bool,
     pub(crate) timeout: Option<u16>,
@@ -368,6 +370,7 @@ impl Default for Config {
             frontend: Frontend::Trunk(PathBuf::new()),
             frontend_env: Vec::new(),
             lock: String::from("rehearsal.lock"),
+            reduced_motion: false,
             sessions: String::from("e2e-sessions"),
             staged: false,
             timeout: None,
@@ -403,6 +406,14 @@ impl Config {
     /// What the run lock is called inside whichever directory `--lock` names.
     pub fn lock_name(mut self, name: impl Into<String>) -> Self {
         self.lock = name.into();
+        self
+    }
+
+    /// Have the browser report that it prefers reduced motion, so that an
+    /// application which honours it does not animate and no test waits for it.
+    /// `E2E_MOTION=normal` shows a run with its animations all the same.
+    pub fn reduced_motion(mut self) -> Self {
+        self.reduced_motion = true;
         self
     }
 

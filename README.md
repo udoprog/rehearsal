@@ -187,12 +187,13 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 | `E2E_TIMINGS` | As `--timings`. |
 | `E2E_DIST` | A frontend that is already built, served in place of building one. |
 | `E2E_THEME` | `dark` or `light`, for the colour scheme the browser reports (Firefox). |
-| `E2E_MOTION` | `reduce` or `normal`, for the motion preference the browser reports (Firefox). |
+| `E2E_MOTION` | `reduce` or `normal`, for the motion preference the browser reports. Overrides [`Config::reduced_motion`]. |
 | `E2E_SCALE` | The device pixel ratio the browser reports. |
 | `E2E_SHOTS` | Where [`TestDriver::snapshot`] writes; relative to `target/e2e-shots`. |
 | `E2E_MAX_BROWSERS` | As `--max-browsers`. Slots are lock files in `$XDG_RUNTIME_DIR/rehearsal`, else `rehearsal-<uid>` in the temporary directory. |
 
 [`Config::lock_name`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.lock_name
+[`Config::reduced_motion`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.reduced_motion
 [`Config::sessions_dir`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.sessions_dir
 [`Config::staged`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 [`Config::timeout`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.timeout
