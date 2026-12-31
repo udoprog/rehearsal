@@ -595,7 +595,7 @@ macro_rules! common {
                     .into())
                 }
                 result = task => {
-                    Ok(result?.into_iter().map(|inner| TestElement { inner, wait_timeout: self.wait_timeout, waiting: self.waiting.clone(), holding: self.holding.clone() }).collect::<Vec<_>>())
+                    Ok(result?.into_iter().map(|inner| TestElement { inner, wait_timeout: self.wait_timeout, waiting: self.waiting.clone(), holding: self.holding.clone(), direct: self.direct.clone() }).collect::<Vec<_>>())
                 }
             }
         }

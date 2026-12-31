@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use thirtyfour::By;
 
 use crate::actions::{actions, drag_actions};
+use crate::direct::{Press, Target};
 use crate::finding::{OutOfTime, is_intercepted, poll};
 use crate::{IntoBy, TestDriver, TestElement};
 
@@ -132,8 +133,18 @@ impl TestDriver {
 
         tracing::trace!(?by, index, "Pressing element");
 
-        self.press_nth_with(by, index, "pressing", async |item| item.click().await)
-            .await
+        let directly = async || match &self.direct {
+            Some(direct) => {
+                let target = Target::Nth(by.clone(), index);
+                direct.press(self.inner.handle(), target).await
+            }
+            None => Ok(Press::NotHere),
+        };
+
+        self.press_nth_with(&by, index, "pressing", directly, async |item| {
+            Ok(item.inner.click().await?)
+        })
+        .await
     }
 
     /// The same as [`TestDriver::press_nth`], right-handed. A context menu that
@@ -144,9 +155,13 @@ impl TestDriver {
 
         tracing::trace!(?by, index, "Right-clicking element");
 
-        self.press_nth_with(by, index, "right-clicking", async |item| {
-            item.context_click().await
-        })
+        self.press_nth_with(
+            &by,
+            index,
+            "right-clicking",
+            async || Ok(Press::NotHere),
+            async |item| item.context_click().await,
+        )
         .await
     }
 
@@ -169,6 +184,7 @@ impl TestDriver {
 
         self.press_with(
             timeout,
+            async || Ok(Press::NotHere),
             async || {
                 let mut found = None;
                 let mut matched = 0;
@@ -196,12 +212,13 @@ impl TestDriver {
 
     /// Press the `index`th element matching `by` with `press` until it lands,
     /// giving up with what the last attempt said under a timeout saying what
-    /// `doing` was.
+    /// `doing` was. See [`Self::press_with`] for `directly`.
     async fn press_nth_with(
         &self,
-        by: By,
+        by: &By,
         index: usize,
         doing: &str,
+        directly: impl AsyncFn() -> Result<Press>,
         press: impl AsyncFn(&TestElement) -> Result<()>,
     ) -> Result<()> {
         let timeout = format!(
@@ -211,6 +228,7 @@ impl TestDriver {
 
         self.press_with(
             timeout,
+            directly,
             async || Ok(self.find_all(by.clone()).await?.into_iter().nth(index)),
             press,
         )
@@ -224,9 +242,13 @@ impl TestDriver {
     /// A press another element took instead, as a sticky bar takes one on an
     /// element WebDriver scrolled to the window's edge, brings the element to
     /// the middle of the window before the next attempt.
+    ///
+    /// Each attempt is made by `directly` alone unless it says
+    /// [`Press::NotHere`].
     async fn press_with(
         &self,
         timeout: String,
+        directly: impl AsyncFn() -> Result<Press>,
         find: impl AsyncFn() -> Result<Option<TestElement>>,
         press: impl AsyncFn(&TestElement) -> Result<()>,
     ) -> Result<()> {
@@ -237,6 +259,12 @@ impl TestDriver {
             self.wait_timeout,
             || timeout.clone(),
             async || {
+                match directly().await? {
+                    Press::Pressed => return Ok(Some(())),
+                    Press::Missing => return Ok(None),
+                    Press::NotHere => {}
+                }
+
                 if let Some(item) = find().await? {
                     match press(&item).await {
                         Ok(()) => return Ok(Some(())),

@@ -236,6 +236,7 @@ use anyhow::Result;
 mod actions;
 mod browser;
 mod budget;
+mod direct;
 mod dist;
 mod driver;
 mod element;
@@ -456,6 +457,9 @@ impl Config {
     ///
     /// [`TestDriver::in_frame`] sizes the page where it is, where the browser
     /// can, instead of opening it again in a frame.
+    ///
+    /// In Chrome [`TestElement::click`] and [`TestDriver::press_nth`] send an
+    /// ordinary press over WebDriver BiDi, which takes a fraction of the time.
     ///
     /// **An `alert`, `confirm` or `prompt` stays open until the test answers
     /// it**, through [`TestDriver::webdriver`]. Until then nearly every command

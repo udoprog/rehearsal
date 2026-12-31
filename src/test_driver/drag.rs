@@ -52,6 +52,7 @@ impl TestDriver {
             wait_timeout: self.wait_timeout,
             waiting: self.waiting.clone(),
             holding: self.holding.clone(),
+            direct: self.direct.clone(),
         };
         input.send_keys(paths).await?;
         Ok(input)

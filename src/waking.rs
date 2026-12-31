@@ -24,6 +24,7 @@ use thirtyfour::session::http::{Body, HttpClient};
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Duration, Instant};
 
+use crate::direct;
 use crate::finding::{POLL_INTERVAL, WAIT_TIMEOUT, bounded};
 
 /// Where the shortest sleep starts from once a change came to nothing.
@@ -264,44 +265,46 @@ pub(crate) async fn noting<T>(look: impl Future<Output = T>) -> (T, Option<Durat
     (output, asked)
 }
 
-fn note(took: Duration) {
+/// Say that the page took this long to answer something the look under way
+/// asked it.
+pub(crate) fn note(took: Duration) {
     _ = ASKED.try_with(|asked| asked.set(asked.get().max(Some(took))));
 }
 
 /// Whether the WebDriver command at `path` is one that a dialog the page has
 /// open fails, and which dismisses it.
 fn asks_page(path: &str) -> bool {
-    let command = path
-        .split_once("/session/")
-        .and_then(|(_, rest)| rest.split_once('/'))
-        .map_or("", |(_, command)| command);
+    let command = direct::command(path);
 
     !(matches!(command, "" | "window" | "window/handles" | "timeouts")
         || command.starts_with("alert/"))
 }
 
 /// The HTTP client of a WebDriver session, noting for [`noting`] what is asked
-/// through it.
+/// through it, and for `session` what becomes of it.
 #[derive(Clone)]
 pub(crate) struct Client {
     inner: reqwest::Client,
+    session: Arc<direct::Session>,
 }
 
 impl Client {
-    pub(crate) fn new() -> reqwest::Result<Self> {
+    pub(crate) fn new(session: Arc<direct::Session>) -> reqwest::Result<Self> {
         // What `thirtyfour` gives a client of its own.
         let inner = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
 
-        Ok(Self { inner })
+        Ok(Self { inner, session })
     }
 }
 
 #[async_trait::async_trait]
 impl HttpClient for Client {
     async fn send(&self, request: Request<Body<'_>>) -> WebDriverResult<Response<Bytes>> {
-        let asks = asks_page(request.uri().path());
+        let path = request.uri().path();
+        let asks = asks_page(path);
+        let sent = self.session.sending(request.method(), path, request.body());
 
         if asks {
             // Said at once, for a look that gives up on the answer.
@@ -313,6 +316,12 @@ impl HttpClient for Client {
 
         if asks {
             note(began.elapsed());
+        }
+
+        if let (Some(sent), Ok(answer)) = (sent, &answer)
+            && answer.status().is_success()
+        {
+            self.session.succeeded(sent, answer.body());
         }
 
         answer

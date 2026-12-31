@@ -6,6 +6,7 @@ use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
 use crate::actions::{actions, drag_actions};
+use crate::direct::{Direct, Press, Target};
 use crate::finding::common;
 use crate::page_file::{FILE_LIST, encode};
 use crate::{Holding, IntoBy, PageFile, Waiting};
@@ -29,6 +30,7 @@ pub struct TestElement {
     pub(crate) wait_timeout: Duration,
     pub(crate) waiting: Waiting,
     pub(crate) holding: Holding,
+    pub(crate) direct: Option<Direct>,
 }
 
 impl TestElement {
@@ -41,9 +43,19 @@ impl TestElement {
     /// Click the element.
     ///
     /// Returns as soon as the click is done, not once what it opened has come to
-    /// rest.
+    /// rest. In a [staged](crate::Config::staged) suite in Chrome, an element
+    /// that is itself sliding is clicked once it rests.
     pub async fn click(&self) -> Result<()> {
         tracing::trace!("Clicking element");
+
+        if let Some(direct) = &self.direct {
+            let target = Target::Element(&self.inner);
+
+            if direct.press(self.inner.handle(), target).await? == Press::Pressed {
+                return Ok(());
+            }
+        }
+
         self.inner.click().await?;
         Ok(())
     }

@@ -18,6 +18,7 @@ use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
 use crate::actions::actions;
+use crate::direct::{self, Direct};
 use crate::driver::{self, Driver, QUIT_TIMEOUT, STARTUP_TIMEOUT, with_cleanup};
 use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
 use crate::stage::{Forward, HISTORY_LIMIT};
@@ -200,32 +201,40 @@ impl Browser {
         );
 
         let url = format!("http://{}", webdriver.address);
+        let engine = webdriver.engine();
         let connected = webdriver
             .during(deadline, "startup", async {
-                let client = waking::Client::new()?;
+                let session = Arc::<direct::Session>::default();
+                let client = waking::Client::new(session.clone())?;
                 let open = |caps| WebDriver::builder(&url, caps).client(client.clone());
 
                 if !caps.contains_key(BIDI) {
-                    return Ok((open(caps).await?, None));
+                    return Ok((open(caps).await?, None, None));
                 }
 
                 match open(caps.clone()).await {
                     Ok(driver) => {
                         let viewport = Viewport::connect(&driver).await;
-                        Ok((driver, viewport))
+                        let direct = match engine {
+                            Engine::Chrome if viewport.is_some() => {
+                                Direct::connect(&driver, session).await
+                            }
+                            _ => None,
+                        };
+                        Ok((driver, viewport, direct))
                     }
                     Err(error) if refused(&error) => {
                         caps.remove(BIDI);
                         caps.remove(DIALOGS);
                         let driver = open(caps).await?;
                         viewport::unavailable(error);
-                        Ok((driver, None))
+                        Ok((driver, None, None))
                     }
                     Err(error) => Err(error.into()),
                 }
             })
             .await;
-        let (driver, viewport) = match connected {
+        let (driver, viewport, direct) = match connected {
             Ok(connected) => connected,
             Err(error) => return Err(with_cleanup(error, webdriver.terminate().await)),
         };
@@ -246,6 +255,7 @@ impl Browser {
                 watching: AtomicBool::new(false),
                 threw_before: Mutex::default(),
                 holding: Holding::default(),
+                direct,
                 forward: None,
                 viewport,
                 downloads,
@@ -1162,11 +1172,12 @@ mod browser_tests {
     use std::sync::atomic::Ordering;
 
     use anyhow::{Context, Result, ensure};
-    use thirtyfour::Key;
     use thirtyfour::error::WebDriverErrorInner;
+    use thirtyfour::{By, Key};
 
     use super::{Browser, empty_dir, gone, remove, run_one, write_chain};
-    use crate::{Fixture, TestDriver};
+    use crate::direct::{Press, Target};
+    use crate::{Engine, Fixture, TestDriver};
 
     /// The page at an address, kept for the next test.
     struct Page(&'static str);
@@ -1561,6 +1572,355 @@ mod browser_tests {
         .await;
 
         close(browser, result).await
+    }
+
+    /// Serve `page` at every address of a port of its own, at `/slow` only after
+    /// a while.
+    async fn serve(page: &'static str) -> Result<(String, tokio::task::JoinHandle<()>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 8192];
+                _ = stream.read(&mut request).await;
+                if request.starts_with(b"GET /slow ") {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+
+        Ok((url, server))
+    }
+
+    /// Run `test` on `page` in the browser of a staged suite.
+    async fn on_served(
+        page: &'static str,
+        test: impl AsyncFnOnce(&TestDriver) -> Result<()>,
+    ) -> Result<()> {
+        let (url, server) = serve(page).await?;
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            browser.reset(&mut Page("data:text/html,")).await?;
+            let driver = &browser.driver;
+            driver.inner.goto(&url).await?;
+            let chrome = browser.webdriver.engine() == Engine::Chrome;
+            ensure!(driver.direct.is_some() == chrome, "it presses another way");
+            test(driver).await
+        }
+        .await;
+
+        server.abort();
+        close(browser, result).await
+    }
+
+    const PRESSED: &str = r#"<!doctype html>
+        <button id="one">one</button> <input id="field"> <input id="box" type="checkbox">
+        <select id="pick"><option>1</option><option id="second">2</option></select>
+        <script>
+        window.heard = [];
+        for (const kind of ["click", "dblclick"]) {
+            one.addEventListener(kind, e => heard.push([kind, e.detail, e.isTrusted, e.ctrlKey]));
+        }
+        </script>"#;
+
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_press_is_what_a_user_does() -> Result<()> {
+        on_served(PRESSED, async |driver| {
+            driver.press_nth("#one", 0).await?;
+            driver.find_one_by("#one").await?.click().await?;
+            let heard = eval(driver, "return heard.splice(0);").await?;
+            let click = serde_json::json!(["click", 1, true, false]);
+            ensure!(heard == serde_json::json!([click, click]), "{heard}");
+            ensure!(eval(driver, "return one.matches(':hover');").await? == true);
+
+            driver.press_nth(By::XPath("//input"), 0).await?;
+            let field = driver.find_one_by("#field").await?;
+            ensure!(driver.focused_attr("id").await?.as_deref() == Some("field"));
+            field.send_keys("ab").await?;
+            driver.press_key(Key::Backspace).await?;
+            ensure!(field.value().await? == "a");
+
+            driver.press_nth("#box", 0).await?;
+            ensure!(eval(driver, "return box.checked;").await? == true);
+            driver.press_nth("#second", 0).await?;
+            ensure!(eval(driver, "return pick.value;").await? == "2");
+
+            // Firefox's driver keeps what is held from its clicks.
+            if driver.direct.is_some() {
+                driver.hold_key(Key::Control.into()).await?;
+                driver.press_nth("#one", 0).await?;
+                driver.release_key(Key::Control.into()).await?;
+                let heard = eval(driver, "return heard.splice(0);").await?;
+                ensure!(
+                    heard == serde_json::json!([["click", 1, true, true]]),
+                    "{heard}"
+                );
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    const UNUSUAL: &str = r#"<!doctype html>
+        <style>
+        #under, #over { position: fixed; left: 0; top: 0; width: 80px; height: 30px; }
+        #slides, #swings { position: fixed; left: 200px; top: 0; width: 80px; height: 24px; }
+        #swings { left: 400px; animation: swing 1s infinite linear; }
+        @keyframes swing { from { top: 0; } to { top: 700px; } }
+        </style>
+        <button id="under">under</button><div id="over"></div>
+        <p style="margin-top: 60px"><button id="plain">plain</button> <button id="off" disabled>off</button>
+        <button id="hidden" style="visibility: hidden">hidden</button> <input id="files" type="file">
+        <select id="pick"><option id="first">1</option></select></p>
+        <button id="slides">slides</button><button id="swings">swings</button>
+        <iframe id="child" srcdoc="<button id='inside'>inside</button>"></iframe>
+        <div style="height: 3000px"></div><button id="far">far</button>
+        <script>
+        window.pressed = [];
+        addEventListener("click", e => pressed.push(e.target.id));
+        </script>"#;
+
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn only_an_ordinary_press_is_made_without_the_driver() -> Result<()> {
+        on_served(UNUSUAL, async |driver| {
+            let Some(direct) = &driver.direct else {
+                return Ok(());
+            };
+
+            let page = driver.inner.handle();
+            let press = async |by: &str| direct.press(page, Target::Nth(By::Css(by), 0)).await;
+
+            for (by, expected) in [
+                ("#plain", Press::Pressed),
+                ("#far", Press::Pressed),
+                ("#missing", Press::Missing),
+                ("#under", Press::NotHere),
+                ("#off", Press::NotHere),
+                ("#hidden", Press::NotHere),
+                ("#files", Press::NotHere),
+                ("#pick", Press::NotHere),
+                ("#first", Press::NotHere),
+                ("#swings", Press::NotHere),
+                ("no[[selector", Press::NotHere),
+            ] {
+                let came = press(by).await?;
+                ensure!(came == expected, "{by}: {came:?}");
+            }
+
+            driver.hold_key('a').await?;
+            ensure!(press("#plain").await? == Press::NotHere, "with a key held");
+            driver.release_key('a').await?;
+            ensure!(press("#plain").await? == Press::Pressed);
+
+            let pressed = eval(driver, "return pressed;").await?;
+            ensure!(
+                pressed == serde_json::json!(["plain", "far", "plain"]),
+                "{pressed}"
+            );
+
+            driver.inner.enter_frame(0).await?;
+            ensure!(press("#inside").await? == Press::NotHere, "in a frame");
+            driver.press_nth("#inside", 0).await?;
+            driver.inner.enter_default_frame().await?;
+            ensure!(press("#plain").await? == Press::Pressed, "out of it");
+
+            let gone = driver.find_one_by("#far").await?;
+            eval(driver, "far.remove();").await?;
+            let Err(error) = gone.click().await else {
+                anyhow::bail!("an element that is gone was pressed");
+            };
+            ensure!(crate::finding::is_stale(&error), "{error:#}");
+            Ok(())
+        })
+        .await
+    }
+
+    /// Pressing where it was would miss it.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn what_slides_is_pressed_once_it_rests() -> Result<()> {
+        on_served(UNUSUAL, async |driver| {
+            if driver.direct.is_none() {
+                return Ok(());
+            }
+
+            for _ in 0..10 {
+                eval(
+                    driver,
+                    "slides.animate([{ transform: 'translateY(700px)' }, { transform: 'none' }], \
+                     { duration: 120, easing: 'ease-out' });",
+                )
+                .await?;
+                driver.press_nth("#slides", 0).await?;
+                let pressed = eval(driver, "return pressed.splice(0);").await?;
+                ensure!(pressed == serde_json::json!(["slides"]), "{pressed}");
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// The browser says nothing of a press until the dialog it opened closes.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_press_that_opens_a_dialog_is_done() -> Result<()> {
+        const PAGE: &str = r#"<!doctype html><button id="ask">ask</button><p id="told"></p>
+            <script>
+            const really = () => { told.textContent += confirm("Really?") + " "; };
+            ask.onclick = really;
+            onkeydown = really;
+            </script>"#;
+
+        on_served(PAGE, async |driver| {
+            if driver.direct.is_none() {
+                return Ok(());
+            }
+
+            driver.press_nth("#ask", 0).await?;
+            ensure!(driver.inner.get_alert_text().await? == "Really?");
+            driver.inner.accept_alert().await?;
+            driver.wait_text("#told", "true").await?;
+
+            driver.press_key(Key::Escape).await?;
+            driver.inner.dismiss_alert().await?;
+            driver.wait_text("#told", "true false").await?;
+
+            driver.press_nth("#ask", 0).await?;
+            driver.inner.accept_alert().await?;
+            driver.wait_text("#told", "true false true").await
+        })
+        .await
+    }
+
+    /// What follows a press that leaves the page is done to the next one.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_press_that_leaves_the_page_is_followed() -> Result<()> {
+        const PAGE: &str = r#"<!doctype html><a id="link" href="/next">next</a>
+            <button id="script" onclick="location = '/next'">next</button>
+            <button id="add" onclick="told.textContent += 'x'">add</button><p id="told"></p>"#;
+
+        on_served(PAGE, async |driver| {
+            if driver.direct.is_none() {
+                return Ok(());
+            }
+
+            for by in ["#link", "#script", "#link", "#script"] {
+                eval(driver, "window.old = true;").await?;
+                driver.press_nth(by, 0).await?;
+                driver.press_nth("#add", 0).await?;
+                let seen = eval(driver, "return [window.old === true, told.textContent];").await?;
+                ensure!(seen == serde_json::json!([false, "x"]), "{by}: {seen}");
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// A key reaches the page a press opened, however long that takes to come.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_key_after_a_press_that_leaves_the_page_is_heard_on_the_next() -> Result<()> {
+        const PAGE: &str = r#"<!doctype html><a id="link" href="/slow">next</a>
+            <button id="script" onclick="location = '/slow'">next</button><p id="told"></p>
+            <script>onkeydown = e => { told.textContent += e.key; };</script>"#;
+
+        on_served(PAGE, async |driver| {
+            // Firefox's driver now and then answers before the next page is there.
+            if driver.direct.is_none() {
+                return Ok(());
+            }
+
+            for by in ["#link", "#script", "#link", "#script"] {
+                eval(driver, "window.old = true;").await?;
+                driver.press_nth(by, 0).await?;
+                driver.press_key(Key::Home).await?;
+                let seen = eval(driver, "return [window.old === true, told.textContent];").await?;
+                ensure!(seen == serde_json::json!([false, "Home"]), "{by}: {seen}");
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// The page does not hear it later either, once the dialog is closed.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_key_while_a_dialog_is_open_fails() -> Result<()> {
+        const PAGE: &str = r#"<!doctype html><button id="ask">ask</button>
+            <script>
+            window.heard = [];
+            ask.onclick = () => { heard.push(confirm("Really?")); };
+            onkeydown = e => { heard.push(e.key); };
+            </script>"#;
+
+        on_served(PAGE, async |driver| {
+            driver.press_nth("#ask", 0).await?;
+            let Err(error) = driver.press_key(Key::Home).await else {
+                anyhow::bail!("a key was pressed with a dialog open");
+            };
+            ensure!(format!("{error:#}").contains("Really?"), "{error:#}");
+            driver.inner.accept_alert().await?;
+
+            driver.press_key(Key::End).await?;
+            let heard = eval(driver, "return heard;").await?;
+            ensure!(heard == serde_json::json!([true, "End"]), "{heard}");
+            Ok(())
+        })
+        .await
+    }
+
+    /// The browser may have no window left to say that the press is done in.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_press_that_closes_its_window_is_made_once() -> Result<()> {
+        const PAGE: &str = r#"<!doctype html><button id="down">down</button>
+            <button id="click">click</button>
+            <script>
+            const leave = () => { opener.closed_by += 1; close(); };
+            down.onpointerdown = leave;
+            click.onclick = leave;
+            </script>"#;
+
+        on_served(PAGE, async |driver| {
+            let first = driver.inner.window().await?;
+
+            for by in ["#down", "#click", "#down", "#click"] {
+                eval(driver, "window.closed_by = 0; window.open('/');").await?;
+                let windows = driver.inner.windows().await?;
+                let popup = windows.into_iter().find(|window| *window != first);
+                let popup = popup.context("no window was opened")?;
+                driver.inner.switch_to_window(popup).await?;
+                driver.press_nth(by, 0).await?;
+
+                driver.inner.switch_to_window(first.clone()).await?;
+                let windows = driver.inner.windows().await?.len();
+                let pressed = eval(driver, "return closed_by;").await?;
+                ensure!(
+                    windows == 1 && pressed == 1,
+                    "{by}: {windows} windows, pressed {pressed} times"
+                );
+            }
+
+            Ok(())
+        })
+        .await
     }
 
     /// Whether the test passed or failed, and in whichever window it was left.

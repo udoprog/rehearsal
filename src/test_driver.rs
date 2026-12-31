@@ -8,6 +8,7 @@ use anyhow::{Result, bail, ensure};
 use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
+use crate::direct::Direct;
 use crate::finding::common;
 use crate::{Holding, IntoBy, TestElement, Waiting};
 
@@ -52,6 +53,8 @@ pub struct TestDriver {
     /// watched them, oldest first.
     pub(crate) threw_before: Mutex<Vec<String>>,
     pub(crate) holding: Holding,
+    /// What presses in place of the browser's driver, where that is quicker.
+    pub(crate) direct: Option<Direct>,
     /// The address the page is loaded through, while the suite is
     /// [staged](crate::Config::staged).
     pub(crate) forward: Option<crate::stage::Forward>,
