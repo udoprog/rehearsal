@@ -17,8 +17,11 @@
 //! What a browser keeps of a server's answers goes by the address, so it is made
 //! to [`forget`] them before another server is behind it.
 
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
@@ -54,15 +57,30 @@ macro_rules! script {
 /// Take the application down. Answers with what is left of it or of the test
 /// before, or `None` where the page has no stage.
 ///
+/// What the methods of [`TestDriver`](crate::TestDriver) put on the page is
+/// undone first, where it can be. They may lie over one another, so that goes on
+/// for as long as it gets anywhere.
+///
 /// What a test put on the page through WebDriver is out of the page's own sight
 /// in Firefox, so it is looked for here. What its waits left is taken away.
 pub(crate) async fn down(driver: &WebDriver, keep: bool) -> Result<Option<Vec<String>>> {
     let script = script!(
-        "const ours = [window, document, WebSocket] \
+        "const page = window.wrappedJSObject ?? window; \
+                 const ours = () => [...new Set([page, window, document, WebSocket] \
                      .flatMap(on => Object.getOwnPropertyNames(on)) \
-                     .filter(name => name.startsWith('__e2e')); \
-                 if (ours.length > 0) { \
-                     done(JSON.stringify(ours.map(name => `the test's own ${name}`))); \
+                     .filter(name => name.startsWith('__e2e')))]; \
+                 let kept; \
+                 for (let undone = true; undone;) { \
+                     undone = false; \
+                     kept = ours().map(name => { \
+                         const undo = (page[name] ?? window[name])?.undo; \
+                         const why = undo ? undo() : `the test's own ${name}`; \
+                         if (why === '') undone = true; \
+                         return why; \
+                     }); \
+                 } \
+                 if (kept.length > 0) { \
+                     done(JSON.stringify(kept)); \
                      return; \
                  } \
                  stage.down(arguments[0]).then( \
@@ -109,6 +127,115 @@ pub(crate) async fn up(driver: &WebDriver, path: &str, push: bool) -> Result<boo
         "showing the application again failed: {error}"
     );
     Ok(true)
+}
+
+/// How many reasons for loading pages afresh are named.
+const REASONS: usize = 3;
+
+/// The most characters of a reason that are said.
+const REASON_LENGTH: usize = 100;
+
+static PAGES: Mutex<Pages> = Mutex::new(Pages::new());
+
+/// What this run did between tests in a staged browser.
+pub(crate) fn pages() -> MutexGuard<'static, Pages> {
+    PAGES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many pages were kept from one test to the next, and why others were not.
+pub(crate) struct Pages {
+    kept: usize,
+    afresh: usize,
+    reasons: Vec<Reason>,
+}
+
+struct Reason {
+    /// What it has in common with those counted as the same.
+    general: String,
+    said: String,
+    pages: usize,
+}
+
+impl Pages {
+    const fn new() -> Self {
+        Self {
+            kept: 0,
+            afresh: 0,
+            reasons: Vec::new(),
+        }
+    }
+
+    pub(crate) fn keep(&mut self) {
+        self.kept += 1;
+    }
+
+    /// Count a page loaded afresh for all of `reasons`, each of them once.
+    pub(crate) fn load<'a>(&mut self, reasons: impl IntoIterator<Item = &'a str>) {
+        self.afresh += 1;
+        let mut counted = HashSet::new();
+
+        for said in reasons {
+            let line = said.lines().next().unwrap_or_default();
+            let said = line.chars().take(REASON_LENGTH).collect::<String>();
+            let general = general(&said);
+            let first = counted.insert(general.clone());
+
+            match self.reasons.iter_mut().find(|r| r.general == general) {
+                Some(reason) => {
+                    reason.pages += usize::from(first);
+
+                    if reason.said != said {
+                        reason.said = general;
+                    }
+                }
+                None => self.reasons.push(Reason {
+                    general,
+                    said,
+                    pages: 1,
+                }),
+            }
+        }
+    }
+
+    /// What to say of it at the end of the run, where there is anything to.
+    pub(crate) fn summary(&self) -> Option<String> {
+        if self.afresh == 0 {
+            return None;
+        }
+
+        let mut reasons = self.reasons.iter().collect::<Vec<_>>();
+        reasons.sort_by_key(|reason| Reverse(reason.pages));
+
+        let mut said = reasons
+            .iter()
+            .take(REASONS)
+            .map(|reason| format!("{} ({})", reason.said, reason.pages))
+            .collect::<Vec<_>>();
+
+        if let Some(more @ 1..) = reasons.len().checked_sub(REASONS) {
+            said.push(format!("and {more} more"));
+        }
+
+        Some(format!(
+            "{} of {} pages loaded afresh between tests: {}",
+            self.afresh,
+            self.kept + self.afresh,
+            said.join(", ")
+        ))
+    }
+}
+
+/// `said` without the addresses and numbers in it.
+fn general(said: &str) -> String {
+    let general = |word| match word {
+        word if str::contains(word, "://") || word.starts_with('/') => "…",
+        word if word.starts_with(|c: char| c.is_ascii_digit()) && word.parse::<f64>().is_ok() => {
+            "…"
+        }
+        word => word,
+    };
+
+    said.split(' ').map(general).collect::<Vec<_>>().join(" ")
 }
 
 /// How many history entries the page has.
@@ -376,7 +503,51 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{Forward, path};
+    use super::{Forward, Pages, path};
+
+    #[test]
+    fn a_run_that_kept_every_page_has_nothing_to_say() {
+        let mut pages = Pages::new();
+        assert_eq!(pages.summary(), None);
+        pages.keep();
+        assert_eq!(pages.summary(), None);
+    }
+
+    #[test]
+    fn pages_loaded_afresh_are_counted_by_reason() {
+        let mut pages = Pages::new();
+        pages.keep();
+        pages.load(["fetch replaced"]);
+
+        for _ in 0..2 {
+            pages.load(["a timeout of 10000 ms", "a timeout of 10000 ms"]);
+        }
+
+        assert_eq!(
+            pages.summary().as_deref(),
+            Some(
+                "3 of 4 pages loaded afresh between tests: \
+                 a timeout of 10000 ms (2), fetch replaced (1)"
+            )
+        );
+    }
+
+    #[test]
+    fn reasons_that_differ_in_an_address_or_a_number_are_one() {
+        let mut pages = Pages::new();
+        pages.load(["a socket to ws://127.0.0.1:1/a", "a timeout of 600 ms"]);
+        pages.load(["a socket to ws://127.0.0.1:2/a", "a timeout of 700.5 ms"]);
+        pages.load(["a socket to ws://127.0.0.1:2/a", "a request to /a"]);
+        pages.load(["an error: it\nfailed", "a global a1"]);
+
+        assert_eq!(
+            pages.summary().as_deref(),
+            Some(
+                "4 of 4 pages loaded afresh between tests: a socket to … (3), \
+                 a timeout of … ms (2), a request to /a (1), and 2 more"
+            )
+        );
+    }
 
     /// A server that says `name` to whoever connects, and holds on.
     async fn server(name: &'static str) -> Result<Url> {

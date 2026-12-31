@@ -12,8 +12,12 @@ use crate::{IntoBy, TestDriver, TestElement};
 const PAGE_MARK: &str = "__e2eKeptPage";
 
 /// The element property [`TestDriver::mark`] sets and
-/// [`TestDriver::kept_marked`] reads.
+/// [`TestDriver::kept_marked`] reads. It is the page's [`MARKS`] at the time.
 const ELEMENT_MARK: &str = "__e2eMarked";
+
+/// The `window` property holding what elements are marked with. Once it is
+/// gone, an element that outlives it is no longer marked.
+const MARKS: &str = "__e2eMarks";
 
 impl TestDriver {
     /// **Mark the document now showing**, so that [`Self::page_kept`] can
@@ -26,7 +30,8 @@ impl TestDriver {
 
         self.inner
             .execute(
-                "window[arguments[0]] = true;",
+                "const name = arguments[0]; \
+                 window[name] = { undo: () => { delete window[name]; return ''; } };",
                 vec![serde_json::json!(PAGE_MARK)],
             )
             .await?;
@@ -41,7 +46,7 @@ impl TestDriver {
         let kept = self
             .inner
             .execute(
-                "return window[arguments[0]] === true;",
+                "return window[arguments[0]] !== undefined;",
                 vec![serde_json::json!(PAGE_MARK)],
             )
             .await?;
@@ -74,8 +79,15 @@ impl TestDriver {
 
                 self.inner
                     .execute(
-                        "for (const el of arguments[0]) el[arguments[1]] = true;",
-                        vec![elements_json(&elements)?, serde_json::json!(ELEMENT_MARK)],
+                        "const [elements, mark, name] = arguments; \
+                         const marks = window[name] ??= \
+                             { undo: () => { delete window[name]; return ''; } }; \
+                         for (const el of elements) el[mark] = marks;",
+                        vec![
+                            elements_json(&elements)?,
+                            serde_json::json!(ELEMENT_MARK),
+                            serde_json::json!(MARKS),
+                        ],
                     )
                     .await?;
 
@@ -108,8 +120,14 @@ impl TestDriver {
                 let kept = self
                     .inner
                     .execute(
-                        "return arguments[0].filter(el => el[arguments[1]] === true).length;",
-                        vec![elements_json(&elements)?, serde_json::json!(ELEMENT_MARK)],
+                        "const [elements, mark, name] = arguments; \
+                         const marks = window[name]; \
+                         return marks ? elements.filter(el => el[mark] === marks).length : 0;",
+                        vec![
+                            elements_json(&elements)?,
+                            serde_json::json!(ELEMENT_MARK),
+                            serde_json::json!(MARKS),
+                        ],
                     )
                     .await?;
 

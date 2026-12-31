@@ -44,8 +44,7 @@ impl TestDriver {
     pub async fn capture_downloads(&self) -> Result<()> {
         let function = "() => { \
              for (const kept of document.querySelectorAll('[data-e2e-download]')) kept.remove(); \
-             if (document.__e2eCapturing) return; \
-             document.__e2eCapturing = true; \
+             if (window.__e2eDownloads) return; \
              const encode = blob => new Promise((resolve, reject) => { \
                  const reader = new FileReader(); \
                  reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1)); \
@@ -62,7 +61,7 @@ impl TestDriver {
                  kept.textContent = await encode(await response.blob()); \
                  kept.setAttribute('data-outcome', 'saved'); \
              }; \
-             document.addEventListener('click', event => { \
+             const click = event => { \
                  const link = event.target.closest && event.target.closest('a[download]'); \
                  if (!link) return; \
                  event.preventDefault(); \
@@ -71,7 +70,14 @@ impl TestDriver {
                  kept.setAttribute('data-e2e-download', link.download); \
                  document.head.appendChild(kept); \
                  keep(link, kept).catch(e => kept.setAttribute('data-outcome', 'failed: ' + e)); \
-             }, true); \
+             }; \
+             document.addEventListener('click', click, true); \
+             window.__e2eDownloads = { undo: () => { \
+                 document.removeEventListener('click', click, true); \
+                 for (const kept of document.querySelectorAll('[data-e2e-download]')) kept.remove(); \
+                 delete window.__e2eDownloads; \
+                 return ''; \
+             } }; \
          }";
 
         self.inject(function, Vec::new()).await

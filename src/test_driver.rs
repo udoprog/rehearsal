@@ -32,6 +32,25 @@ mod wheel;
 
 pub use self::canvas::CanvasSize;
 
+/// Bind `keep` in a page script to what remembers the property `name` of `of`,
+/// and answers with a function that puts it back.
+///
+/// What a method of [`TestDriver`] leaves in the page is under a name of its own
+/// on `window` starting with `__e2e`. Where the page can be put back as it was,
+/// that has an `undo`, which does so, takes the name away and answers with an
+/// empty string. Otherwise it changes nothing, and answers with what is in the
+/// way. A stage calls it before the application is taken down.
+macro_rules! keep {
+    () => {
+        "const keep = (of, name) => { \
+             const own = Object.getOwnPropertyDescriptor(of, name); \
+             return () => { delete of[name]; if (own) Object.defineProperty(of, name, own); }; \
+         }; "
+    };
+}
+
+use keep;
+
 /// A number handed to a page script as an argument, refused unless it is
 /// finite: JSON has no infinity or NaN, so the page would read `null` instead.
 fn finite(what: &str, value: f64) -> Result<serde_json::Value> {

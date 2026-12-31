@@ -695,6 +695,10 @@ async fn drive<F: Fixture>(
         elapsed.as_secs_f64()
     );
 
+    if let Some(afresh) = crate::stage::pages().summary() {
+        say!("{afresh}");
+    }
+
     // After the count and before the session's name, so a run read from the
     // bottom answers "did it pass" first and "what is getting slow" second.
     // `--list` returned long before this, so nothing here reaches a listing.

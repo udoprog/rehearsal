@@ -438,10 +438,12 @@ impl Config {
     ///
     /// Every test still gets a fixture of its own. What the browser stores for
     /// the page is cleared between them, and so is its cache, so no test is
-    /// given an answer of an earlier one's server. Where the last test or the
-    /// application left something behind that would reach the next, the run says
-    /// what it was and loads a fresh page, as it does where there is no stage.
-    /// `--fresh-pages` does so for every test.
+    /// given an answer of an earlier one's server. What the methods of
+    /// [`TestDriver`] put on the page is taken off it. Where the last test or the
+    /// application left something else behind that would reach the next, a fresh
+    /// page is loaded, as it is where there is no stage, and **the end of the run
+    /// says how many pages were, and what was left**. `--fresh-pages` loads one
+    /// for every test.
     ///
     /// Firefox clears its cache for an answer the page fetches, so a page is
     /// loaded afresh there where its Content-Security-Policy has a `connect-src`

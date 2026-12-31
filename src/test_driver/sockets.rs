@@ -5,6 +5,7 @@
 use anyhow::Result;
 
 use crate::TestDriver;
+use crate::test_driver::keep;
 
 /// The state shared by the WebSocket calls, installed once per page as
 /// `window.__e2eSockets` and bound to `s`.
@@ -12,13 +13,19 @@ use crate::TestDriver;
 /// What is held is a copy of what was sent: `send_with_u8_array` hands JS a
 /// view over wasm linear memory, which the caller is free to reuse once
 /// `send` returns (see [`TestDriver::delay_websocket_sends`]).
+///
+/// The sockets are the page's own, so undoing this closes none: one still open
+/// once the application is down is for the stage to find. What is held is
+/// dropped, as it is where a page goes away.
 macro_rules! sockets {
     () => {
-        "const s = window.__e2eSockets || (window.__e2eSockets = (() => { \
+        concat!("const s = window.__e2eSockets || (window.__e2eSockets = (() => { ", keep!(), " \
              const Real = window.WebSocket; \
+             const unwrap = keep(window, 'WebSocket'); \
+             const unpatch = keep(Real.prototype, 'send'); \
              const send = Real.prototype.send; \
              const s = { sockets: new Set(), held: [], hold: null, refusing: false, send }; \
-             window.WebSocket = new Proxy(Real, { \
+             const wrapped = window.WebSocket = new Proxy(Real, { \
                  construct(target, args, newTarget) { \
                      const socket = Reflect.construct(target, args, newTarget); \
                      s.sockets.add(socket); \
@@ -26,7 +33,7 @@ macro_rules! sockets {
                      return socket; \
                  }, \
              }); \
-             Real.prototype.send = function (data) { \
+             const patched = Real.prototype.send = function (data) { \
                  s.sockets.add(this); \
                  if (s.hold !== null) { \
                      const copy = ArrayBuffer.isView(data) \
@@ -42,32 +49,62 @@ macro_rules! sockets {
                  } \
                  return send.call(this, data); \
              }; \
+             s.undo = () => { \
+                 if (window.WebSocket !== wrapped) return 'WebSocket replaced'; \
+                 if (Real.prototype.send !== patched) return 'WebSocket.send replaced'; \
+                 unwrap(); \
+                 unpatch(); \
+                 s.hold = null; \
+                 s.refusing = false; \
+                 s.held = []; \
+                 s.sockets.clear(); \
+                 delete window.__e2eSockets; \
+                 return ''; \
+             }; \
              return s; \
-         })());"
+         })());")
     };
 }
 
 /// The state shared by the fetch calls, installed once per page as
 /// `window.__e2eFetches` and bound to `f`.
+///
+/// It is not undone while a fetch is held: whoever waits for the answer may
+/// outlive the application, and would wait for ever.
 macro_rules! fetches {
     () => {
-        "const f = window.__e2eFetches || (window.__e2eFetches = (() => { \
+        concat!(
+            "const f = window.__e2eFetches || (window.__e2eFetches = (() => { ",
+            keep!(),
+            " \
              const real = window.fetch; \
-             const f = { hold: null, held: [] }; \
-             window.fetch = function (input, init) { \
+             const unwrap = keep(window, 'fetch'); \
+             const f = { hold: null, held: [], unanswered: 0 }; \
+             const wrapped = window.fetch = function (input, init) { \
                  if (f.hold !== null) { \
                      const given = input instanceof Request ? input.url : String(input); \
                      let url = given; \
                      try { url = new URL(given, location.href).href; } catch (e) {} \
                      if (url.includes(f.hold)) { \
+                         f.unanswered += 1; \
                          return new Promise((resolve, reject) => f.held.push( \
-                             () => real.call(window, input, init).then(resolve, reject))); \
+                             () => real.call(window, input, init).then(resolve, reject) \
+                                 .finally(() => { f.unanswered -= 1; }))); \
                      } \
                  } \
                  return real.call(window, input, init); \
              }; \
+             f.undo = () => { \
+                 if (window.fetch !== wrapped) return 'fetch replaced'; \
+                 if (f.unanswered > 0) return 'a request held by the test'; \
+                 unwrap(); \
+                 f.hold = null; \
+                 delete window.__e2eFetches; \
+                 return ''; \
+             }; \
              return f; \
          })());"
+        )
     };
 }
 

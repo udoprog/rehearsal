@@ -528,27 +528,39 @@ impl Browser {
         self.cleared = false;
 
         if self.driver.forward.is_none() {
+            self.loads_afresh(&["the fixture is not plain HTTP on this machine"]);
             return;
         }
 
         let driver = &self.driver.inner;
 
-        let why = match phase(Phase::StageDown, crate::stage::down(driver, false)).await {
+        let left = match phase(Phase::StageDown, crate::stage::down(driver, false)).await {
             Ok(Some(left)) if left.is_empty() => match crate::stage::history(driver).await {
                 Ok(entries) if entries <= HISTORY_LIMIT => {
                     self.cleared = true;
                     return;
                 }
-                Ok(entries) => format!("the page has {entries} history entries"),
-                Err(error) => format!("{error:#}"),
+                Ok(entries) => vec![format!("a page with {entries} history entries")],
+                Err(error) => vec![format!("{error:#}")],
             },
-            Ok(Some(left)) => format!("the last test left {}", left.join(", ")),
-            Ok(None) => String::from("the last page has no stage"),
-            Err(error) => format!("{error:#}"),
+            Ok(Some(left)) => left,
+            Ok(None) => vec![String::from("a page without a stage")],
+            Err(error) => vec![format!("{error:#}")],
         };
 
-        tracing::info!("Loading a fresh page: {why}");
+        self.loads_afresh(&left);
         self.driver.forward = None;
+    }
+
+    /// Say why the page of the last test is not kept, where the suite is staged.
+    fn loads_afresh(&self, left: &[impl AsRef<str>]) {
+        if !self.staged {
+            return;
+        }
+
+        let left = left.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+        tracing::info!("Loading a fresh page: {}", left.join(", "));
+        crate::stage::pages().load(left);
     }
 
     /// Show the application again in the page [`Browser::clear_stage`] cleared,
@@ -560,6 +572,7 @@ impl Browser {
         };
 
         if !forward.point(url).await {
+            self.loads_afresh(&["a fixture at another host"]);
             return Ok(false);
         }
 
@@ -575,7 +588,7 @@ impl Browser {
         .await?;
 
         if !forgotten {
-            tracing::info!("Loading a fresh page: the browser's cache cannot be cleared");
+            self.loads_afresh(&["a cache the browser does not clear"]);
             return Ok(false);
         }
 
@@ -592,9 +605,11 @@ impl Browser {
         )
         .await?;
 
-        // Preparing the browser may have taken it to another page.
-        if !shown {
-            phase(Phase::Goto, self.driver.inner.goto(at.as_str())).await?;
+        // Preparing the browser may have taken it to another page, which is
+        // the suite's own choice and nothing to say of.
+        match shown {
+            true => crate::stage::pages().keep(),
+            false => phase(Phase::Goto, self.driver.inner.goto(at.as_str())).await?,
         }
 
         Ok(true)
@@ -968,8 +983,9 @@ pub(crate) async fn run_one<F: Fixture>(
                 recycled_fixture = Some(prev);
             }
             Ok((kept, false)) => {
-                if kept {
-                    browser.clear_stage().await;
+                match kept {
+                    true => browser.clear_stage().await,
+                    false => browser.loads_afresh(&["a closed tab"]),
                 }
 
                 if let Err(error) = phase(Phase::FixtureQuit, prev.quit()).await {
@@ -996,6 +1012,7 @@ pub(crate) async fn run_one<F: Fixture>(
                     };
                 }
 
+                browser.loads_afresh(&["a fixture that was not recycled"]);
                 warnings.push(error.context("recycling the previous fixture"));
 
                 if let Err(error) = phase(Phase::FixtureQuit, prev.quit()).await {
@@ -2939,6 +2956,120 @@ mod browser_tests {
             driver.reload().await?;
             let from = page_from(driver).await?;
             ensure!(from == "two", "a page that was reloaded came from {from}");
+            two.quit().await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// Run `script` as the page's own.
+    async fn in_page(driver: &TestDriver, script: &str) -> Result<()> {
+        let script = format!(
+            "const script = document.createElement('script'); \
+             script.textContent = {}; \
+             document.body.append(script); \
+             script.remove();",
+            serde_json::json!(script)
+        );
+        eval(driver, &script).await?;
+        Ok(())
+    }
+
+    /// What the driver's own methods put on a page is taken off it, whichever
+    /// lies over which, so the page is kept and does what it did.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_is_kept_after_what_the_driver_put_on_it() -> Result<()> {
+        const FUNCTIONS: &str = "[WebSocket, WebSocket.prototype.send, fetch, \
+            navigator.clipboard.writeText, CanvasRenderingContext2D.prototype.clearRect]";
+
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            let mut one = Named::start("one", "").await?;
+            let mut two = Named::start("two", "").await?;
+            browser.reset(&mut one).await?;
+            let driver = &browser.driver;
+            in_page(driver, &format!("window.were = {FUNCTIONS};")).await?;
+
+            driver.track_websockets().await?;
+            driver.delay_websocket_sends(60_000).await?;
+            driver.hold_websocket_sends(None).await?;
+            driver.disconnect_websockets().await?;
+            driver.hold_fetches("").await?;
+            driver.capture_clipboard().await?;
+            driver.capture_downloads().await?;
+            driver.mark_page().await?;
+            ensure!(driver.mark("#who").await? == 1);
+            ensure!(driver.kept_marked("#who").await? == 1);
+            let who = driver.find_one_by("#who").await?;
+            driver.watch_mutations(&who).await?;
+            driver.watch_mutations(&who).await?;
+
+            in_page(
+                driver,
+                "document.body.dataset.replaced = \
+                     were.slice(0, 4).filter((was, n) => was !== [WebSocket, WebSocket.prototype.send, \
+                         fetch, navigator.clipboard.writeText][n]).length;",
+            )
+            .await?;
+            let replaced = eval(driver, "return document.body.dataset.replaced;").await?;
+            // Firefox keeps the watch for mutations out of the page's sight.
+            ensure!(replaced == "4", "{replaced} functions are replaced");
+
+            browser.clear_stage().await;
+            one.quit().await?;
+            ensure!(browser.reset(&mut two).await?, "the page was not kept");
+            let driver = &browser.driver;
+
+            in_page(
+                driver,
+                &format!(
+                    "document.body.dataset.replaced = \
+                         {FUNCTIONS}.filter((is, n) => is !== were[n]).length; \
+                     document.body.dataset.names = \
+                         Object.getOwnPropertyNames(window).filter(n => n.startsWith('__e2e'));"
+                ),
+            )
+            .await?;
+            let seen = eval(
+                driver,
+                "return [document.body.dataset.replaced, document.body.dataset.names];",
+            )
+            .await?;
+            ensure!(seen == serde_json::json!(["0", ""]), "it left {seen}");
+            ensure!(!driver.page_kept().await?, "the page is marked");
+            ensure!(driver.kept_marked("#who").await? == 0, "it is marked");
+            ensure!(driver.mark("a").await? == 1);
+            ensure!(driver.kept_marked("#who").await? == 0, "marked by another");
+            ensure!(driver.mutations().await.is_err(), "it is watched");
+            ensure!(data_from(driver, false).await? == "two");
+            two.quit().await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// Nobody can tell what waits for a request that is never made.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_with_a_request_held_is_not_kept() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            let mut one = Named::start("one", "").await?;
+            let mut two = Named::start("two", "").await?;
+            browser.reset(&mut one).await?;
+            let driver = &browser.driver;
+            driver.hold_fetches("/data").await?;
+            in_page(driver, "fetch('/data');").await?;
+            ensure!(driver.held_fetches().await? == 1);
+
+            browser.clear_stage().await;
+            one.quit().await?;
+            ensure!(!browser.reset(&mut two).await?, "the page was kept");
             two.quit().await
         }
         .await;

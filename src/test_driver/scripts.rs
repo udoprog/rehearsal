@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::test_driver::keep;
 use crate::{TestDriver, TestElement};
 
 impl TestDriver {
@@ -15,12 +16,25 @@ impl TestDriver {
     /// until the page is next loaded. Capturing again forgets what was copied
     /// before.
     pub async fn capture_clipboard(&self) -> Result<()> {
-        let function = "() => { \
+        let function = concat!(
+            "() => { ",
+            keep!(),
+            "window.__e2eClipboard?.undo(); \
              document.body.removeAttribute('data-copied'); \
-             navigator.clipboard.writeText = async text => { \
+             const { clipboard } = navigator; \
+             const restore = keep(clipboard, 'writeText'); \
+             const captured = clipboard.writeText = async text => { \
                  document.body.setAttribute('data-copied', text); \
              }; \
-         }";
+             window.__e2eClipboard = { undo: () => { \
+                 if (clipboard.writeText !== captured) \
+                     return 'navigator.clipboard.writeText replaced'; \
+                 restore(); \
+                 document.body.removeAttribute('data-copied'); \
+                 delete window.__e2eClipboard; \
+                 return ''; \
+             } }; }"
+        );
 
         self.inject(function, Vec::new()).await
     }
@@ -43,17 +57,34 @@ impl TestDriver {
     /// already handed off, never a live alias into memory the caller is free
     /// to keep mutating.
     pub async fn delay_websocket_sends(&self, millis: u64) -> Result<()> {
-        let function = "millis => { \
-             WebSocket.__e2eOriginalSend = WebSocket.__e2eOriginalSend \
-                 || WebSocket.prototype.send; \
-             const send = WebSocket.__e2eOriginalSend; \
-             WebSocket.prototype.send = function(data) { \
+        let function = concat!(
+            "millis => { \
+             const d = window.__e2eDelay || (window.__e2eDelay = (() => { ",
+            keep!(),
+            "const { prototype } = WebSocket; \
+             const { send } = prototype; \
+             const restore = keep(prototype, 'send'); \
+             const d = { waiting: new Set() }; \
+             const delayed = prototype.send = function(data) { \
                  const copy = data && typeof data.slice === 'function' \
                      ? data.slice() : data; \
-                 setTimeout(() => { if (this.readyState === 1) send.call(this, copy); }, \
-                     millis); \
+                 const timer = setTimeout(() => { \
+                     d.waiting.delete(timer); \
+                     if (this.readyState === 1) send.call(this, copy); \
+                 }, d.millis); \
+                 d.waiting.add(timer); \
              }; \
-         }";
+             d.stop = () => { restore(); delete window.__e2eDelay; }; \
+             d.undo = () => { \
+                 if (prototype.send !== delayed) return 'WebSocket.send replaced'; \
+                 for (const timer of d.waiting) clearTimeout(timer); \
+                 d.stop(); \
+                 return ''; \
+             }; \
+             return d; \
+             })()); \
+             d.millis = millis; }"
+        );
 
         self.inject(function, vec![serde_json::json!(millis)]).await
     }
@@ -65,14 +96,8 @@ impl TestDriver {
     /// that stops looking right after, a trap for one that keeps going and
     /// pays it on every send from here to the next page load.
     pub async fn stop_delaying_websocket_sends(&self) -> Result<()> {
-        let function = "() => { \
-             if (WebSocket.__e2eOriginalSend) { \
-                 WebSocket.prototype.send = WebSocket.__e2eOriginalSend; \
-                 delete WebSocket.__e2eOriginalSend; \
-             } \
-         }";
-
-        self.inject(function, Vec::new()).await
+        self.inject("() => { window.__e2eDelay?.stop(); }", Vec::new())
+            .await
     }
 
     /// Wait until the text last written to the clipboard since
@@ -284,36 +309,43 @@ impl TestDriver {
     pub async fn watch_mutations(&self, element: &TestElement) -> Result<()> {
         self.inner
             .execute(
-                "if (window.__e2eMutations) { \
-                   window.__e2eMutations.observer.disconnect(); \
-                   window.__e2eMutations.outer.disconnect(); \
-                 } \
+                concat!(
+                    keep!(),
+                    "window.__e2eMutations?.undo(); \
                  const watch = { count: 0, kinds: [] }; \
-                 watch.observer = new MutationObserver(records => { \
+                 const observer = new MutationObserver(records => { \
                    watch.count += records.length; \
                    for (const r of records) { \
                      const classes = r.target.getAttribute && r.target.getAttribute('class'); \
                      watch.kinds.push(r.type + ':' + (r.attributeName || '') + ':' + (classes || r.target.nodeName)); \
                    } \
                  }); \
-                 watch.observer.observe(arguments[0], \
+                 observer.observe(arguments[0], \
                    { subtree: true, childList: true, attributes: true, characterData: true }); \
                  const node = arguments[0]; \
-                 watch.outer = new MutationObserver(records => { \
+                 const outer = new MutationObserver(records => { \
                    for (const r of records) for (const n of r.removedNodes) \
                      if (n === node || n.contains(node)) { watch.count += 1; watch.kinds.push('removed'); } \
                  }); \
-                 watch.outer.observe(document.body, { subtree: true, childList: true }); \
-                 if (!window.__e2eClearRect) { \
-                   window.__e2eClearRect = CanvasRenderingContext2D.prototype.clearRect; \
-                   CanvasRenderingContext2D.prototype.clearRect = function (...args) { \
-                     const watch = window.__e2eMutations; \
-                     if (watch && watch.node.contains(this.canvas)) { watch.count += 1; watch.kinds.push('redrawn'); } \
-                     return window.__e2eClearRect.apply(this, args); \
-                   }; \
-                 } \
-                 watch.node = node; \
-                 window.__e2eMutations = watch;",
+                 outer.observe(document.body, { subtree: true, childList: true }); \
+                 const { prototype } = CanvasRenderingContext2D; \
+                 const { clearRect } = prototype; \
+                 const restore = keep(prototype, 'clearRect'); \
+                 const watched = prototype.clearRect = function (...args) { \
+                   if (node.contains(this.canvas)) { watch.count += 1; watch.kinds.push('redrawn'); } \
+                   return clearRect.apply(this, args); \
+                 }; \
+                 watch.undo = () => { \
+                   if (prototype.clearRect !== watched) \
+                     return 'CanvasRenderingContext2D.clearRect replaced'; \
+                   observer.disconnect(); \
+                   outer.disconnect(); \
+                   restore(); \
+                   delete window.__e2eMutations; \
+                   return ''; \
+                 }; \
+                 window.__e2eMutations = watch;"
+                ),
                 vec![element.inner.to_json()?],
             )
             .await?;

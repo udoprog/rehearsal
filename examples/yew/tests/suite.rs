@@ -329,6 +329,75 @@ mod left_behind {
         driver.mark_page().await
     }
 
+    /// Everything the driver's own methods put on the page is taken off it.
+    pub async fn helpers(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        ensure!(!driver.page_kept().await?, "marked by another test");
+        ensure!(driver.mutations().await.is_err(), "watched by another test");
+        let before = loaded(driver).await?;
+
+        driver.delay_websocket_sends(60_000).await?;
+        driver.track_websockets().await?;
+        in_page(
+            driver,
+            "const socket = new WebSocket(`ws://${location.host}/api/name`); \
+             socket.send('delayed');",
+        )
+        .await?;
+        driver.hold_websocket_sends(None).await?;
+        in_page(
+            driver,
+            "new WebSocket(`ws://${location.host}/api/name`).send('held');",
+        )
+        .await?;
+        ensure!(driver.held_websocket_sends().await? == 1);
+        driver.disconnect_websockets().await?;
+
+        driver.hold_fetches("/api/name").await?;
+        in_page(driver, "fetch('/api/name').then(got => got.text());").await?;
+        ensure!(driver.held_fetches().await? == 1);
+        driver.release_fetches().await?;
+
+        driver.capture_clipboard().await?;
+        in_page(driver, "navigator.clipboard.writeText('copied');").await?;
+        driver.wait_copied("copied").await?;
+
+        driver.capture_downloads().await?;
+        in_page(
+            driver,
+            "const link = document.createElement('a'); \
+             link.href = '/api/name'; \
+             link.download = 'name.txt'; \
+             document.body.append(link); \
+             link.click(); \
+             link.remove();",
+        )
+        .await?;
+        driver.take_download().await?;
+
+        driver.mark("body").await?;
+        driver.mark_page().await?;
+        ensure!(driver.page_kept().await?, "the mark is gone");
+        let main = driver.find_one_by("main").await?;
+        driver.watch_mutations(&main).await?;
+        driver.press_nth(testid("add"), 0).await?;
+        driver.wait_text(testid("count"), "1").await?;
+        ensure!(driver.mutations().await?.0 > 0, "nothing was counted");
+
+        driver.go(&format!("{}/next", fixture.url)).await?;
+        driver.wait_text(testid("path"), "/next").await?;
+        ensure!((loaded(driver).await? == before) == staged());
+        ensure!(driver.kept_marked("body").await? == 0);
+        ensure!(driver.held_websocket_sends().await? == 0);
+
+        // For the next test to find gone.
+        driver.hold_websocket_sends(None).await?;
+        driver.hold_fetches("").await?;
+        driver.capture_clipboard().await?;
+        driver.capture_downloads().await?;
+        driver.mark_page().await
+    }
+
     pub async fn a_size(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
         fixture.is_fresh(driver, "/start").await?;
         let (width, height) = TestDriver::PHONE;
@@ -474,7 +543,7 @@ mod on_a_phone {
 rehearsal::harness! {
     App;
     in_place::{one, two, three},
-    left_behind::{a_timer, a_hold, a_replaced_function, replaced_functions, nothing, a_mark, a_size, a_closed_tab},
+    left_behind::{a_timer, a_hold, a_replaced_function, replaced_functions, nothing, a_mark, helpers, a_size, a_closed_tab},
     going::{in_place, as_a_link_does, afresh_where_something_is_left},
     on_a_phone::{in_place, at_another_address},
 }
