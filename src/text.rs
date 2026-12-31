@@ -15,7 +15,8 @@ use crate::finding::read;
 
 /// The text of each element of a list as WebDriver reads it, or `false` for one
 /// which is left to WebDriver itself: with a shadow tree, the options of a list,
-/// an image map, or text the stylesheet capitalizes.
+/// an image map, text the stylesheet capitalizes, or what one version of the
+/// rules takes to have a size and another does not.
 const TEXTS: &str = r#"
 const LEFT = {};
 const NEWLINE = /^\s*[\n\r\t]\s*$/;
@@ -54,14 +55,23 @@ const boxOf = el => {
 };
 const empty = box => box.right <= box.left || box.bottom <= box.top;
 
+// Whether an element has a size, or holds what has one. Browsers come with
+// different versions of WebDriver's rules: the older count any text there is,
+// the newer none which is not displayed or is only a line break and spaces.
+// Where that makes a difference, WebDriver is to say.
 const sized = el => {
     const is = about(el);
     return is.sized ??= (() => {
         const box = boxOf(el);
         if (!empty(box)) return true;
         if (el.localName === 'path' && (box.right > box.left || box.bottom > box.top)) return parseInt(is.style.strokeWidth, 10) > 0;
-        if (is.unseen || !is.drawn || is.style.overflow === 'hidden') return false;
-        return [...el.childNodes].some(node => node.nodeType === 3 ? !NEWLINE.test(node.data) : node.nodeType === 1 && sized(node));
+        if (is.style.overflow === 'hidden') return false;
+        const texts = [...el.childNodes].filter(node => node.nodeType === 3);
+        const seen = !is.unseen && is.drawn;
+        if (seen && texts.some(node => !NEWLINE.test(node.data))) return true;
+        const held = [...el.children].some(sized);
+        if (held ? !seen : texts.length > 0) throw LEFT;
+        return held;
     })();
 };
 

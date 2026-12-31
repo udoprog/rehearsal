@@ -45,6 +45,16 @@ c</div>
 <div data-case="shadow">light</div>
 <div data-case="fields">label <input value="typed"><textarea>area</textarea><button>press</button></div>
 <div data-case="empty"></div>
+<div data-case="lone-space" style="height: 0">
+&nbsp;</div>
+<div data-case="space-line">before<div style="height: 0">
+&nbsp;</div>after</div>
+<div data-case="broken-line">before<i style="display: inline-block">
+</i>after</div>
+<div data-case="above" style="position: absolute; top: -500px">above<span style="display: none">not</span></div>
+<div data-case="above-unseen" style="position: absolute; top: -500px">above<span style="visibility: hidden; font-size: 0">not</span></div>
+<div data-case="above-alone" style="position: absolute; top: -500px">above</div>
+<div data-case="slid-out" class="cut"><div style="position: absolute; left: -200px; width: 50px">panel<b style="display: none">not</b></div></div>
 </div>
 "##,
     script: r##"
