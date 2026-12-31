@@ -52,6 +52,12 @@ Where the application leaves something behind that would reach the next test
 own in the body), the runner says what it was and loads a fresh page
 instead.
 
+The same goes for what a test replaced in the browser and did not put back:
+anything of `history`, `navigator`, `document`, `screen`, `performance`,
+`console`, `Math`, `Date` and the like, and the functions of `window` and of
+prototypes that tests tend to replace, such as `fetch`, `open` and
+`WebSocket.prototype.send`. Other prototypes are not looked at.
+
 **State in a `static` or a `thread_local!` is neither reset nor noticed.**
 Keep such state in a component or a context under the [`Stage`].
 

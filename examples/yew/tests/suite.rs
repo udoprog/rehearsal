@@ -118,6 +118,18 @@ impl App {
             .await?;
         ensure!(watched(driver).await?, "the page is not watched for a wait");
         ensure!(driver.local_storage("count").await?.is_none());
+        let replaced = driver
+            .webdriver()
+            .execute(
+                "const { history, History } = window.wrappedJSObject ?? window; \
+                 return history.pushState !== History.prototype.pushState;",
+                Vec::new(),
+            )
+            .await?;
+        ensure!(
+            !replaced.convert::<bool>()?,
+            "history.pushState is replaced"
+        );
         ensure!(driver.webdriver().title().await? == "Counter");
         let size = size(driver).await?;
         ensure!(size.0 == 1600, "it starts at {size:?}");
@@ -148,6 +160,35 @@ async fn loaded(driver: &TestDriver) -> Result<f64> {
         .execute("return performance.timeOrigin;", Vec::new())
         .await?;
     at.json().as_f64().context("when the page was loaded")
+}
+
+/// Run `script` as the page's own.
+async fn in_page(driver: &TestDriver, script: &str) -> Result<()> {
+    driver
+        .webdriver()
+        .execute(
+            "const script = document.createElement('script'); \
+             script.textContent = `{ ${arguments[0]} }`; \
+             document.head.append(script); \
+             script.remove();",
+            vec![script.into()],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Take the application down, and answer with what the stage says is left.
+async fn take_down(driver: &TestDriver) -> Result<Vec<String>> {
+    let left = driver
+        .webdriver()
+        .execute_async(
+            "const done = arguments[arguments.length - 1]; \
+             (window.wrappedJSObject ?? window).rehearsalStage.down(true) \
+                 .then(left => done(JSON.parse(left)));",
+            Vec::new(),
+        )
+        .await?;
+    Ok(left.convert()?)
 }
 
 /// The size of the page.
@@ -217,6 +258,69 @@ mod left_behind {
     pub async fn a_hold(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
         fixture.is_fresh(driver, "/start").await?;
         driver.hold_fetches("").await
+    }
+
+    /// The next test could not navigate with it.
+    pub async fn a_replaced_function(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        in_page(
+            driver,
+            "history.pushState = () => { throw new Error('too many calls'); };",
+        )
+        .await
+    }
+
+    /// Each is named, and has the page loaded again.
+    pub async fn replaced_functions(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+
+        for (script, left) in [
+            (
+                "history.pushState = () => { throw new Error('too many calls'); };",
+                "history.pushState replaced",
+            ),
+            (
+                "Object.defineProperty(navigator, 'clipboard', \
+                     { value: undefined, configurable: true });",
+                "navigator.clipboard replaced",
+            ),
+            ("Math.random = () => 0;", "Math.random replaced"),
+            ("window.open = () => null;", "open replaced"),
+            (
+                "XMLHttpRequest.prototype.open = () => {};",
+                "XMLHttpRequest.open replaced",
+            ),
+        ] {
+            let before = loaded(driver).await?;
+            in_page(driver, script).await?;
+            let said = take_down(driver).await?;
+            ensure!(said == [left], "{script} left {said:?}");
+
+            driver.go(&format!("{}/start", fixture.url)).await?;
+            driver.wait_text(testid("server"), &fixture.name).await?;
+            ensure!(loaded(driver).await? != before, "{script} is still there");
+        }
+
+        Ok(())
+    }
+
+    /// Neither what was put back nor what an application sets as it goes.
+    pub async fn nothing(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        driver.watch_for_errors().await?;
+        in_page(
+            driver,
+            "const { pushState } = history; \
+             history.pushState = () => {}; \
+             history.pushState = pushState; \
+             document.title = 'Another'; \
+             document.onkeydown = () => {}; \
+             document.cookie = 'a=b';",
+        )
+        .await?;
+        let said = take_down(driver).await?;
+        ensure!(said.is_empty(), "it left {said:?}");
+        Ok(())
     }
 
     pub async fn a_mark(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
@@ -370,7 +474,7 @@ mod on_a_phone {
 rehearsal::harness! {
     App;
     in_place::{one, two, three},
-    left_behind::{a_timer, a_hold, a_mark, a_size, a_closed_tab},
+    left_behind::{a_timer, a_hold, a_replaced_function, replaced_functions, nothing, a_mark, a_size, a_closed_tab},
     going::{in_place, as_a_link_does, afresh_where_something_is_left},
     on_a_phone::{in_place, at_another_address},
 }

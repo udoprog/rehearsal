@@ -159,43 +159,78 @@ function track() {
   };
 }
 
+/// The property `name` of `of`, its own or inherited, without reading it.
+function find(of, name) {
+  for (; of; of = Object.getPrototypeOf(of)) {
+    const found = Object.getOwnPropertyDescriptor(of, name);
+    if (found) return found;
+  }
+}
+
+const same = (a, b) => a === b || (!!a && !!b && a.value === b.value && a.get === b.get && a.set === b.set);
+
 /// What the page was before the application was first shown on it.
 function remember() {
   const { title } = document;
   const elements = new Set([...document.head.children, ...document.body.children]);
   const attributes = [document.documentElement, document.body].map(of => [of, [...of.attributes].map(a => [a.name, a.value])]);
   const globals = new Set(Object.getOwnPropertyNames(window));
-  let functions = [];
+  // Assigning to one of these leaves a property of its own, which hides the
+  // one the browser gives it.
+  const singles = Object.entries({
+    history, navigator, document, screen, performance, console, Math, Date,
+    URL: window.URL,
+    crypto: window.crypto,
+    "crypto.subtle": window.crypto?.subtle,
+    indexedDB: window.indexedDB,
+    "navigator.clipboard": navigator.clipboard,
+    "navigator.mediaDevices": navigator.mediaDevices,
+    "navigator.permissions": navigator.permissions,
+    "navigator.serviceWorker": navigator.serviceWorker,
+    "navigator.storage": navigator.storage,
+    "screen.orientation": screen.orientation,
+  }).filter(([, of]) => of);
 
-  // What a test replaces to see or hold what the application does.
-  const read = () => [
-    ["fetch", window.fetch],
-    ["WebSocket", window.WebSocket],
-    ["WebSocket.send", window.WebSocket?.prototype.send],
-    ["setTimeout", window.setTimeout],
-    ["setInterval", window.setInterval],
-    ["requestAnimationFrame", window.requestAnimationFrame],
-    ["localStorage", Object.getOwnPropertyDescriptor(window, "localStorage")?.get],
-    ["sessionStorage", Object.getOwnPropertyDescriptor(window, "sessionStorage")?.get],
-    ["the clipboard", navigator.clipboard?.writeText],
-    ["clearRect", window.CanvasRenderingContext2D?.prototype.clearRect],
-    ["Date", window.Date],
-    ["Date.now", Date.now],
-    ["Math.random", Math.random],
-  ];
+  // What else tests replace to see or hold what the application does.
+  const others = [
+    ...[
+      "fetch", "open", "WebSocket", "setTimeout", "setInterval", "requestAnimationFrame",
+      "localStorage", "sessionStorage", "Date",
+    ].map(name => [name, window, name]),
+    ...[
+      ["WebSocket", "send"],
+      ["XMLHttpRequest", "open"],
+      ["IDBObjectStore", "get"],
+      ["ClipboardEvent", "clipboardData"],
+      ["CanvasRenderingContext2D", "clearRect"],
+    ].map(([of, name]) => [`${of}.${name}`, window[of]?.prototype, name]),
+  ].filter(([, of]) => of);
+
+  let own = [];
+  let found = [];
 
   return {
     settle() {
       globals.add("rehearsalStage");
-      functions = read();
+      own = singles.map(([, of]) => new Map(Object.getOwnPropertyNames(of).map(name => [name, find(of, name)])));
+      found = others.map(([, of, name]) => find(of, name));
     },
     changed() {
       const left = [];
       for (const name of Object.getOwnPropertyNames(window)) {
         if (!globals.has(name) && !NOT_OURS.test(name)) left.push(`a global ${name}`);
       }
-      const now = read();
-      functions.forEach(([name, was], n) => { if (now[n][1] !== was) left.push(`${name} replaced`); });
+      singles.forEach(([single, of], n) => {
+        for (const name of new Set([...own[n].keys(), ...Object.getOwnPropertyNames(of)])) {
+          if (NOT_OURS.test(name)) continue;
+          // The runner's error watch, which goes on hearing the next test.
+          if (of === console && name === "error" && document.body.hasAttribute("data-watching")) continue;
+          // One put back by assigning it is still there, and does no harm.
+          const was = own[n].get(name) ?? find(Object.getPrototypeOf(of), name);
+          if (!same(find(of, name), was)) left.push(`${single}.${name} ${was ? "replaced" : "added"}`);
+        }
+      });
+      others.forEach(([what, of, name], n) => { if (!same(find(of, name), found[n])) left.push(`${what} replaced`); });
       for (const element of [...document.head.children, ...document.body.children]) {
         if (!elements.has(element)) left.push(`a <${element.localName}> in the ${element.parentNode.localName}`);
       }
