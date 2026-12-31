@@ -171,7 +171,7 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 | `--ignored` | Run only the tests declared `#[ignore]`. |
 | `--last-session`, `--session NAME` | Run only what did not pass in that session, tests declared `#[ignore]` included. Passes when nothing is left. |
 | `--timeout SECONDS` | How long one test may run. Defaults to [`Config::timeout`], else 30; 0 waits for ever. |
-| `--fresh-pages` | Load a fresh page for every test, though the suite is [staged](https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged). |
+| `--fresh-pages` | Load a fresh page for every test, though the suite is [staged][Config::staged]. |
 | `--timings` | Under each test, how long each phase took (browser open, fixture start, recycle and quit, tab reset, [`Fixture::prepare`], navigation, the test itself) and its slowest waits. |
 | `--grace SECONDS` | How long a running test is given to finish after Ctrl-C, SIGTERM or SIGHUP. Defaults to 30. A second signal ends the run at once. |
 | `--lock target\|project\|none` | Which other runs this one waits for: those in the same build directory (the default), every worktree of the Git project, or none. |
@@ -208,6 +208,7 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 [`TestDriver`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html
 [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023
 [`examples/yew`]: https://github.com/udoprog/rehearsal/tree/main/examples/yew
+[Config::staged]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 [Trunk]: https://trunkrs.dev
 [trug]: https://github.com/udoprog/trug
 [Yew]: https://yew.rs

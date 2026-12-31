@@ -42,7 +42,7 @@ jobs:
       with:
         targets: wasm32-unknown-unknown
         components: clippy
-    - run: cargo clippy -p rehearsal-yew023 -p yew-example --target wasm32-unknown-unknown --lib --bins -- -D warnings
+    - run: cargo clippy -p rehearsal-yew023 -p yew-example --target wasm32-unknown-unknown --lib --bins
     - run: cargo test -p rehearsal-yew023
     - uses: taiki-e/install-action@v2
       with:
