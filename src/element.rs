@@ -24,6 +24,31 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
+/// Focus a field and select all it holds, answering whether it holds anything,
+/// or with why it cannot be typed over.
+///
+/// The types listed are those where typing replaces a selection in Firefox and
+/// Chrome alike. A date or time is edited part by part, so a text typed there
+/// ends up as another value, and `color` and `range` take no text.
+const SELECT_ALL: &str = r#"
+const [field] = arguments;
+const typed = ['text', 'search', 'url', 'tel', 'password', 'email', 'number'];
+const input = field.localName === 'input';
+const control = input || field.localName === 'textarea';
+if (input && !typed.includes(field.type)) return `is an input of type ${field.type}, which text cannot be typed over in`;
+if (!control && !field.isContentEditable) return 'is not a text field';
+if (!control && field.parentElement?.isContentEditable) return 'is only part of an editable element';
+if (control && field.readOnly) return 'is read-only';
+field.focus();
+if (field.getRootNode().activeElement !== field) return 'does not take focus';
+if (control) {
+    field.select();
+    return field.value !== '' || field.validity.badInput;
+}
+getSelection().selectAllChildren(field);
+return field.textContent !== '' || field.querySelector('img, svg, video, audio, canvas, iframe, input, hr') !== null;
+"#;
+
 /// A wrapped WebElement.
 pub struct TestElement {
     pub(crate) inner: WebElement,
@@ -376,6 +401,11 @@ impl TestElement {
     }
 
     /// Clear the element contents.
+    ///
+    /// This is WebDriver's own clear, which sends `change` but **no `input`**.
+    /// An application that keeps what is typed from `input` never hears that
+    /// the field was emptied, and may put the old text back before the next key
+    /// is sent. [`Self::replace_text`] types over the old text instead.
     pub async fn clear(&self) -> Result<()> {
         tracing::trace!("Clearing element text");
         self.inner.clear().await?;
@@ -386,6 +416,60 @@ impl TestElement {
     pub async fn send_keys(&self, keys: &str) -> Result<()> {
         tracing::trace!(?keys, "Sending keys to element");
         self.inner.send_keys(keys).await?;
+        Ok(())
+    }
+
+    /// **Type `text` over all that the field holds**, as a person who selects
+    /// everything and types does.
+    ///
+    /// The page hears `input` for every key, and the field is never empty on
+    /// the way to a new text, unlike after [`Self::clear`]. An empty `text`
+    /// empties the field with Backspace, and sends nothing where it is empty
+    /// already.
+    ///
+    /// Takes a `textarea`, an element with `contenteditable`, and an `input`
+    /// that text is typed into, `number` included. Fails on any other, such as
+    /// `date`, `color` or `range`, for which there is
+    /// [`TestDriver::set_value`], and on a field that is read-only or does not
+    /// take focus.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use rehearsal::prelude::*;
+    ///
+    /// async fn rename(driver: &TestDriver) -> Result<()> {
+    ///     let name = driver.find_one_by("[data-test=name]").await?;
+    ///     name.replace_text("Ada").await
+    /// }
+    /// ```
+    ///
+    /// [`TestDriver::set_value`]: crate::TestDriver::set_value
+    pub async fn replace_text(&self, text: &str) -> Result<()> {
+        tracing::trace!(?text, "Replacing element text");
+
+        let selected = self
+            .inner
+            .handle()
+            .execute(SELECT_ALL, vec![self.inner.to_json()?])
+            .await?;
+
+        let selected = selected.json();
+
+        if let Some(why) = selected.as_str() {
+            bail!("cannot replace text: the element {why}");
+        }
+
+        let holds_something = selected
+            .as_bool()
+            .context("whether the element holds anything")?;
+
+        if !text.is_empty() {
+            self.inner.send_keys(text).await?;
+        } else if holds_something {
+            self.inner.send_keys(Key::Backspace).await?;
+        }
+
         Ok(())
     }
 

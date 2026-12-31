@@ -60,6 +60,7 @@ const PAGES: &[&Page] = &[
     &finding::PAGE,
     &frame::PAGE,
     &input::PAGE,
+    &input::REPLACE,
     &keyboard::PAGE,
     &marks::PAGE,
     &navigation::PAGE,
@@ -355,6 +356,10 @@ mod suite {
         },
         input::{
             send_keys_and_clear_edit_a_field,
+            replace_text_types_over_the_old_text,
+            replace_text_empties_a_field_and_says_so,
+            replace_text_outlasts_a_redraw_from_a_draft,
+            replace_text_refuses_what_is_not_typed_over,
             focus_blur_and_focused_attr_follow_focus,
             set_value_fires_the_named_event,
             set_text_replaces_the_text_node,

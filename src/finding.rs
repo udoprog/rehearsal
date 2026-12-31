@@ -491,8 +491,7 @@ macro_rules! common {
         /// async fn rename(driver: &TestDriver) -> Result<String> {
         ///     driver
         ///         .with_one("[data-test=name]", async |field| {
-        ///             field.clear().await?;
-        ///             field.send_keys("Ada").await?;
+        ///             field.replace_text("Ada").await?;
         ///             field.value().await
         ///         })
         ///         .await
