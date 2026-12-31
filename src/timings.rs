@@ -38,6 +38,8 @@ pub(crate) enum Phase {
     FixtureRecycle,
     /// Taking the application down in the page it is in.
     StageDown,
+    /// Clearing the browser's cache of what the last test's server answered.
+    CacheClear,
     /// Showing the application afresh in the page it was taken down in.
     StageUp,
     /// Swapping in a fresh tab and sizing the window.
@@ -61,6 +63,7 @@ impl Phase {
             Phase::FixtureStart => "fixture start",
             Phase::FixtureRecycle => "recycle",
             Phase::StageDown => "stage down",
+            Phase::CacheClear => "cache clear",
             Phase::StageUp => "stage up",
             Phase::TabReset => "reset",
             Phase::FixturePrepare => "prepare",

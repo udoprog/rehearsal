@@ -567,6 +567,18 @@ impl Browser {
             return Ok(false);
         };
 
+        // Once the server before is cut off, so that nothing more comes of it.
+        let forgotten = phase(
+            Phase::CacheClear,
+            crate::stage::forget(&self.driver.inner, self.webdriver.engine(), forward),
+        )
+        .await?;
+
+        if !forgotten {
+            tracing::info!("Loading a fresh page: the browser's cache cannot be cleared");
+            return Ok(false);
+        }
+
         phase(Phase::TabReset, async {
             empty_dir(self.driver.downloads.path())?;
             self.driver.set_window_size(WINDOW.0, WINDOW.1).await
@@ -1170,6 +1182,7 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> &str {
 #[cfg(test)]
 mod browser_tests {
     use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
 
     use anyhow::{Context, Result, ensure};
     use thirtyfour::error::WebDriverErrorInner;
@@ -2716,6 +2729,246 @@ mod browser_tests {
             ensure!(lengths[1] == before + 1, "a push made {lengths}");
 
             fixture.quit().await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A server whose every answer says its name, and may be kept by a browser
+    /// for years.
+    struct Named {
+        port: u16,
+        /// Whether preparing the browser leaves the page.
+        leaves: bool,
+        asked: Arc<Mutex<Vec<String>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Named {
+        /// `policy` is the Content-Security-Policy of its pages.
+        async fn start(name: &'static str, policy: &'static str) -> Result<Self> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let asked = Arc::<Mutex<Vec<String>>>::default();
+            let hears = asked.clone();
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let hears = hears.clone();
+
+                    // A connection may be opened and nothing asked on it.
+                    tokio::spawn(async move {
+                        let mut request = [0; 8192];
+                        let Ok(n @ 1..) = stream.read(&mut request).await else {
+                            return;
+                        };
+                        let request = String::from_utf8_lossy(&request[..n]);
+                        let path = request.split(' ').nth(1).unwrap_or_default();
+                        hears.lock().unwrap().push(path.to_owned());
+
+                        let (kind, body) = match path {
+                            "/data" => ("text/plain", name.to_owned()),
+                            "/worker.js" => (
+                                "text/javascript",
+                                "fetch('/data').then(got => got.text()).then(postMessage);"
+                                    .to_owned(),
+                            ),
+                            _ => (
+                                "text/html",
+                                format!(
+                                    "<p id='who'>{name}</p><a href='/other'>other</a><script>\
+                                     window.rehearsalStage = {{\
+                                         down: async () => '[]',\
+                                         up: async path => history.replaceState(null, '', path),\
+                                     }};\
+                                     </script>"
+                                ),
+                            ),
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\n\
+                             last-modified: Mon, 01 Jan 2001 00:00:00 GMT\r\n\
+                             content-security-policy: {policy}\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+
+            Ok(Self {
+                port,
+                leaves: false,
+                asked,
+                server,
+            })
+        }
+
+        /// How often `path` was asked for.
+        fn asked(&self, path: &str) -> usize {
+            let asked = self.asked.lock().unwrap();
+            asked.iter().filter(|asked| *asked == path).count()
+        }
+    }
+
+    impl Fixture for Named {
+        type Setup = &'static str;
+
+        async fn start(name: &'static str) -> Result<Self> {
+            Self::start(name, "").await
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/", self.port)
+        }
+
+        async fn prepare(&mut self, driver: &mut TestDriver) -> Result<()> {
+            if self.leaves {
+                driver.inner.goto("about:blank").await?;
+            }
+
+            Ok(())
+        }
+
+        async fn quit(self) -> Result<()> {
+            self.server.abort();
+            Ok(())
+        }
+    }
+
+    /// The server the page came from.
+    async fn page_from(driver: &TestDriver) -> Result<String> {
+        driver.find_one_by("#who").await?.text().await
+    }
+
+    /// The server `/data` comes from, asked for by the page or by a worker.
+    async fn data_from(driver: &TestDriver, worker: bool) -> Result<String> {
+        let script = match worker {
+            true => {
+                "const done = arguments[0]; \
+                 const worker = new Worker('/worker.js'); \
+                 worker.onmessage = said => { worker.terminate(); done(said.data); };"
+            }
+            false => {
+                "const done = arguments[0]; \
+                 fetch('/data').then(got => got.text()).then(done, error => done(`${error}`));"
+            }
+        };
+        let answer = driver.inner.execute_async(script, Vec::new()).await?;
+        Ok(answer.json().as_str().context("a name")?.to_owned())
+    }
+
+    /// Run a test on `one` that asks it for everything it has, end it, and
+    /// ready the browser for one on `two`. Answers whether the page was kept.
+    async fn follow(browser: &mut Browser, mut one: Named, two: &mut Named) -> Result<bool> {
+        browser.reset(&mut one).await?;
+        let driver = &browser.driver;
+
+        for path in ["other", ""] {
+            let at = driver.address(&format!("{}{path}", one.url()));
+            driver.inner.goto(at).await?;
+            ensure!(page_from(driver).await? == "one");
+        }
+
+        if !one.leaves {
+            ensure!(data_from(driver, false).await? == "one");
+            ensure!(data_from(driver, true).await? == "one");
+        }
+
+        browser.clear_stage().await;
+        one.quit().await?;
+        browser.reset(two).await
+    }
+
+    /// The address is the same from test to test, and what a browser keeps goes
+    /// by the address, so a test could be given the page of the one before.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_staged_page_that_was_left_is_loaded_from_its_own_server() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            let one = Named::start("one", "").await?;
+            let mut two = Named::start("two", "").await?;
+            two.leaves = true;
+            let kept = follow(&mut browser, one, &mut two).await?;
+            ensure!(kept, "the address was not kept");
+
+            let from = page_from(&browser.driver).await?;
+            ensure!(from == "two", "the page came from {from}");
+            two.quit().await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// What a test asks for in a page that was kept comes from its own server,
+    /// and is kept for as long as the test runs.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_kept_page_is_given_nothing_of_an_earlier_server() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            let one = Named::start("one", "").await?;
+            let mut two = Named::start("two", "").await?;
+            let kept = follow(&mut browser, one, &mut two).await?;
+            ensure!(kept, "the page was not kept");
+            let driver = &browser.driver;
+
+            for worker in [true, false] {
+                let from = data_from(driver, worker).await?;
+                ensure!(from == "two", "with worker {worker}, data came from {from}");
+            }
+
+            let asked = two.asked("/data");
+            ensure!(asked == 1, "the same test asked {asked} times");
+
+            driver.find_one_by("a").await?.click().await?;
+            driver.wait_text("#who", "two").await?;
+
+            driver.inner.goto(driver.address(&two.url())).await?;
+            let from = page_from(driver).await?;
+            ensure!(from == "two", "a page that was loaded came from {from}");
+
+            driver.reload().await?;
+            let from = page_from(driver).await?;
+            ensure!(from == "two", "a page that was reloaded came from {from}");
+            two.quit().await
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// Firefox is told to forget by an answer the page asks for, which a page
+    /// may forbid.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_that_cannot_be_told_to_forget_is_not_kept() -> Result<()> {
+        const POLICY: &str = "connect-src 'none'";
+
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            let mut one = Named::start("one", POLICY).await?;
+            let mut two = Named::start("two", POLICY).await?;
+            // Asking for data is forbidden as well.
+            one.leaves = true;
+            let kept = follow(&mut browser, one, &mut two).await?;
+            let engine = browser.webdriver.engine();
+            ensure!(kept == (engine == Engine::Chrome), "kept: {kept}");
+
+            let driver = &browser.driver;
+            driver.inner.goto(driver.address(&two.url())).await?;
+            let from = page_from(driver).await?;
+            ensure!(from == "two", "the page came from {from}");
+            two.quit().await
         }
         .await;
 

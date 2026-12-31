@@ -13,15 +13,22 @@
 //!
 //! The page outlives the server it came from, so it is loaded through a
 //! [`Forward`]: one address that leads to the server of the test under way.
+//!
+//! What a browser keeps of a server's answers goes by the address, so it is made
+//! to [`forget`] them before another server is behind it.
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use thirtyfour::WebDriver;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+use crate::Engine;
 
 /// The most history entries a page may have and still be kept for another test.
 ///
@@ -115,6 +122,30 @@ pub(crate) async fn history(driver: &WebDriver) -> Result<u64> {
         .context("the length of the page's history is not a number")
 }
 
+/// Have the browser forget every answer it keeps from the address of `forward`,
+/// which the page is at. Answers `false` where it may not have.
+///
+/// Telling it to ask the server every time would not do: in Firefox, what a
+/// worker fetches is then still taken from what is kept.
+pub(crate) async fn forget(
+    driver: &WebDriver,
+    engine: Engine,
+    forward: &mut Forward,
+) -> Result<bool> {
+    match engine {
+        Engine::Chrome => {
+            driver
+                .cdp()
+                .network()
+                .clear_browser_cache()
+                .await
+                .context("clearing the browser's cache")?;
+            Ok(true)
+        }
+        Engine::Firefox => forward.forget(driver).await,
+    }
+}
+
 /// The path, query and fragment of `url`.
 pub(crate) fn path(url: &Url) -> &str {
     url.as_str()
@@ -130,6 +161,8 @@ pub(crate) struct Forward {
     /// The server a connection is taken to, and the address it is known by.
     to: watch::Sender<SocketAddr>,
     from: Url,
+    /// The browser was seen to forget what it keeps from here.
+    forgets: bool,
     accepting: JoinHandle<()>,
 }
 
@@ -163,6 +196,7 @@ impl Forward {
             base,
             to,
             from: url.clone(),
+            forgets: false,
             accepting: tokio::spawn(accept(listener, pointed)),
         }))
     }
@@ -182,6 +216,28 @@ impl Forward {
         self.to.send_replace(server);
         self.from = url.clone();
         true
+    }
+
+    /// Lead to a server that has the browser forget what it keeps from this
+    /// address, for as long as the page takes to ask it. Answers `false` where
+    /// the browser does not do so, or the page may not ask.
+    async fn forget(&mut self, driver: &WebDriver) -> Result<bool> {
+        let server = *self.to.borrow();
+        let listener = TcpListener::bind((server.ip(), 0))
+            .await
+            .context("opening an address to clear the cache from")?;
+        self.to.send_replace(listener.local_addr()?);
+
+        let answer = tokio::select! {
+            answer = driver.execute_async(FORGET, vec![serde_json::json!(!self.forgets)]) => answer,
+            never = clear_site_data(listener) => match never {},
+        };
+
+        self.to.send_replace(server);
+
+        let answer = answer.context("clearing the browser's cache")?;
+        self.forgets = answer.json().as_bool() == Some(true);
+        Ok(self.forgets)
     }
 
     /// `url` as the page is to be loaded from, where it is on the server this
@@ -227,6 +283,56 @@ async fn local(url: &Url) -> Option<SocketAddr> {
     }
 
     None
+}
+
+/// Have [`clear_site_data`] make the browser forget what it keeps, and answer
+/// whether it did. To check, which is asked for by the argument, it is given
+/// something to keep first: a browser says nothing where it takes no notice, as
+/// Firefox does of a page whose host is not known to be this machine.
+const FORGET: &str = "\
+    const [check, done] = arguments; \
+    (async () => { \
+        if (check) await fetch('/keep', { cache: 'reload' }); \
+        await fetch('/forget', { cache: 'no-store' }); \
+        if (!check) return true; \
+        const kept = { cache: 'only-if-cached', mode: 'same-origin' }; \
+        return await fetch('/keep', kept).then(got => !got.ok, () => true); \
+    })().then(done, () => done(false));";
+
+/// Answer whoever connects to `listener` that everything kept from there is to
+/// be forgotten, or for `/keep` with something to keep.
+async fn clear_site_data(listener: TcpListener) -> Infallible {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                // Ends once the address leads elsewhere, which cuts it.
+                tokio::spawn(answer(stream));
+            }
+            Err(error) => {
+                tracing::debug!(%error, "accepting a connection to clear the cache");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+async fn answer(mut stream: TcpStream) -> std::io::Result<()> {
+    let mut request = Vec::new();
+
+    while !request.ends_with(b"\r\n\r\n") {
+        if stream.read_buf(&mut request).await? == 0 {
+            return Ok(());
+        }
+    }
+
+    let header = match request.starts_with(b"GET /keep ") {
+        true => "cache-control: max-age=3600",
+        false => "cache-control: no-store\r\nclear-site-data: \"cache\"",
+    };
+
+    let answer =
+        format!("HTTP/1.1 200 OK\r\n{header}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    stream.write_all(answer.as_bytes()).await
 }
 
 async fn accept(listener: TcpListener, pointed: watch::Receiver<SocketAddr>) {

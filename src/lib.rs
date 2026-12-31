@@ -437,10 +437,15 @@ impl Config {
     /// page it is already in, instead of its page being loaded again.
     ///
     /// Every test still gets a fixture of its own. What the browser stores for
-    /// the page is cleared between them. Where the last test or the application
-    /// left something behind that would reach the next, the run says what it
-    /// was and loads a fresh page, as it does where there is no stage.
+    /// the page is cleared between them, and so is its cache, so no test is
+    /// given an answer of an earlier one's server. Where the last test or the
+    /// application left something behind that would reach the next, the run says
+    /// what it was and loads a fresh page, as it does where there is no stage.
     /// `--fresh-pages` does so for every test.
+    ///
+    /// Firefox clears its cache for an answer the page fetches, so a page is
+    /// loaded afresh there where its Content-Security-Policy has a `connect-src`
+    /// without `'self'`, or its host is a name other than `localhost`.
     ///
     /// The page's history is not cleared between tests, so going back too far
     /// may land on an entry of an earlier test. A page whose history has grown
