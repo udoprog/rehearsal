@@ -24,6 +24,8 @@ What the runner takes care of:
 * A record of every run, so `--last-session` runs only what did not pass.
 * One run at a time per build directory (`--lock`).
 * One budget of open browsers shared by every run on the machine (`--max-browsers`).
+* Applications reset in the page they are in, rather than loaded again for
+  every test, where they are wrapped in a [stage](#resetting-in-place).
 * Waits that say what they were waiting for when they give up, and a report of
   what the page was doing when it never came up.
 
@@ -112,6 +114,22 @@ cargo run -p rehearsal --example static_page
 
 <br>
 
+## Resetting in place
+
+Loading a page is most of what a short test costs. An application wrapped in a
+stage is instead taken down and shown afresh in the page it is already in. For
+[Yew] 0.23, that is the `Stage` component of [`rehearsal-yew023`]:
+
+```text
+html! { <Stage><App /></Stage> }
+```
+
+The suite asks for it with [`Config::staged`]. Every test still gets a fixture
+of its own, and a fresh page is loaded wherever something was left behind that
+would reach the next test. [`examples/yew`] is an application with such a suite.
+
+<br>
+
 ## The frontend
 
 By default the fixture's frontend is built once per run with `trunk build`, in
@@ -153,6 +171,7 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 | `--ignored` | Run only the tests declared `#[ignore]`. |
 | `--last-session`, `--session NAME` | Run only what did not pass in that session, tests declared `#[ignore]` included. Passes when nothing is left. |
 | `--timeout SECONDS` | How long one test may run. Defaults to [`Config::timeout`], else 30; 0 waits for ever. |
+| `--fresh-pages` | Load a fresh page for every test, though the suite is [staged](https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged). |
 | `--timings` | Under each test, how long each phase took (browser open, fixture start, recycle and quit, tab reset, [`Fixture::prepare`], navigation, the test itself) and its slowest waits. |
 | `--grace SECONDS` | How long a running test is given to finish after Ctrl-C, SIGTERM or SIGHUP. Defaults to 30. A second signal ends the run at once. |
 | `--lock target\|project\|none` | Which other runs this one waits for: those in the same build directory (the default), every worktree of the Git project, or none. |
@@ -175,6 +194,7 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 
 [`Config::lock_name`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.lock_name
 [`Config::sessions_dir`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.sessions_dir
+[`Config::staged`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 [`Config::timeout`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.timeout
 [`dist()`]: https://docs.rs/rehearsal/latest/rehearsal/fn.dist.html
 [`examples/static_page.rs`]: https://github.com/udoprog/rehearsal/blob/main/examples/static_page.rs
@@ -186,6 +206,8 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 [`harness!`]: https://docs.rs/rehearsal/latest/rehearsal/macro.harness.html
 [`TestDriver::snapshot`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html#method.snapshot
 [`TestDriver`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html
+[`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023
+[`examples/yew`]: https://github.com/udoprog/rehearsal/tree/main/examples/yew
 [Trunk]: https://trunkrs.dev
 [trug]: https://github.com/udoprog/trug
 [Yew]: https://yew.rs

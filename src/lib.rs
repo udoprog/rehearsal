@@ -21,6 +21,8 @@
 //! * A record of every run, so `--last-session` runs only what did not pass.
 //! * One run at a time per build directory (`--lock`).
 //! * One budget of open browsers shared by every run on the machine (`--max-browsers`).
+//! * Applications reset in the page they are in, rather than loaded again for
+//!   every test, where they are wrapped in a [stage](#resetting-in-place).
 //! * Waits that say what they were waiting for when they give up, and a report of
 //!   what the page was doing when it never came up.
 //!
@@ -109,6 +111,22 @@
 //!
 //! <br>
 //!
+//! ## Resetting in place
+//!
+//! Loading a page is most of what a short test costs. An application wrapped in a
+//! stage is instead taken down and shown afresh in the page it is already in. For
+//! [Yew] 0.23, that is the `Stage` component of [`rehearsal-yew023`]:
+//!
+//! ```text
+//! html! { <Stage><App /></Stage> }
+//! ```
+//!
+//! The suite asks for it with [`Config::staged`]. Every test still gets a fixture
+//! of its own, and a fresh page is loaded wherever something was left behind that
+//! would reach the next test. [`examples/yew`] is an application with such a suite.
+//!
+//! <br>
+//!
 //! ## The frontend
 //!
 //! By default the fixture's frontend is built once per run with `trunk build`, in
@@ -183,6 +201,8 @@
 //! [`harness!`]: crate::harness!
 //! [`TestDriver::snapshot`]: crate::TestDriver::snapshot
 //! [`TestDriver`]: crate::TestDriver
+//! [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023
+//! [`examples/yew`]: https://github.com/udoprog/rehearsal/tree/main/examples/yew
 //! [Trunk]: https://trunkrs.dev
 //! [trug]: https://github.com/udoprog/trug
 //! [Yew]: https://yew.rs

@@ -364,6 +364,10 @@ impl Engine {
 
                 let mut prefs = FirefoxPreferences::new();
                 prefs.set("dom.ipc.processCount", 1)?;
+                // After every click, how long to wait for it to begin a
+                // navigation. The default is 50 ms, which each click that does
+                // not begin one takes in full.
+                prefs.set("marionette.navigate-after-click.timeout", 1)?;
                 for name in FIREFOX_PROCESSES_OFF {
                     prefs.set(name, false)?;
                 }
