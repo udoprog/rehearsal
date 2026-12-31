@@ -26,6 +26,7 @@ use tokio::time::{self, Duration, Instant};
 
 use crate::direct;
 use crate::finding::{POLL_INTERVAL, WAIT_TIMEOUT, bounded};
+use crate::timings;
 
 /// Where the shortest sleep starts from once a change came to nothing.
 const SHORTEST: Duration = Duration::from_millis(4);
@@ -302,6 +303,7 @@ impl Client {
 #[async_trait::async_trait]
 impl HttpClient for Client {
     async fn send(&self, request: Request<Body<'_>>) -> WebDriverResult<Response<Bytes>> {
+        let timed = timings::active().then(|| request.uri().path().to_owned());
         let path = request.uri().path();
         let asks = asks_page(path);
         let sent = self.session.sending(request.method(), path, request.body());
@@ -313,6 +315,10 @@ impl HttpClient for Client {
 
         let began = Instant::now();
         let answer = self.inner.send(request).await;
+
+        if let Some(path) = timed {
+            timings::command(began.elapsed(), &path);
+        }
 
         if asks {
             note(began.elapsed());

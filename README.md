@@ -175,7 +175,7 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 | `--last-session`, `--session NAME` | Run only what did not pass in that session, tests declared `#[ignore]` included. Passes when nothing is left. |
 | `--timeout SECONDS` | How long one test may run. Defaults to [`Config::timeout`], else 30; 0 waits for ever. |
 | `--fresh-pages` | Load a fresh page for every test, though the suite is [staged][Config::staged]. |
-| `--timings` | Under each test, how long each phase took (browser open, fixture start, recycle and quit, tab reset, [`Fixture::prepare`], navigation, the test itself) and its slowest waits. |
+| `--timings` | Under each test, how long each phase took (browser open, fixture start, recycle and quit, tab reset, [`Fixture::prepare`], navigation, the test itself), its slowest waits, and how many commands of each kind it sent the browser, with the time they took. |
 | `--grace SECONDS` | How long a running test is given to finish after Ctrl-C, SIGTERM or SIGHUP. Defaults to 30. A second signal ends the run at once. |
 | `--lock target\|project\|none` | Which other runs this one waits for: those in the same build directory (the default), every worktree of the Git project, or none. |
 | `--lock-wait SECONDS` | How long to wait for that lock. Defaults to 300; 0 waits for ever. |

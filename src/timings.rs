@@ -1,5 +1,6 @@
 //! **Where one test's time went**, for `--timings`: how long each phase of the
-//! test took, and the waits that took longest.
+//! test took, the waits that took longest, and what the test's own commands to
+//! the browser came to.
 //!
 //! Nothing here is measured unless the runner scoped a [`Timings`] around the
 //! test with [`within`]; outside one, every function here answers at once and
@@ -7,6 +8,7 @@
 //! always has.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::rc::Rc;
@@ -88,6 +90,9 @@ pub(crate) struct Wait {
 pub(crate) struct Timings {
     pub(crate) phases: Vec<(Phase, Duration)>,
     pub(crate) waits: Vec<Wait>,
+    /// How many commands of each kind the test itself sent the browser, and how
+    /// long they took, those its waits looked with among them.
+    pub(crate) commands: BTreeMap<String, (usize, Duration)>,
 }
 
 /// Run `future` with `timings` collecting what it measures, or just run it
@@ -112,6 +117,10 @@ pub(crate) fn active() -> bool {
 pub(crate) async fn phase<T>(phase: Phase, future: impl Future<Output = T>) -> T {
     if !active() {
         return future.await;
+    }
+
+    if phase == Phase::Body {
+        _ = TIMINGS.try_with(|timings| timings.borrow_mut().commands.clear());
     }
 
     let began = Instant::now();
@@ -141,6 +150,27 @@ pub(crate) fn wait(took: Duration, attempts: usize, answered: bool, what: String
     });
 }
 
+/// Count a command to the browser that took `took`, by the path of its request.
+pub(crate) fn command(took: Duration, path: &str) {
+    _ = TIMINGS.try_with(|timings| {
+        let mut timings = timings.borrow_mut();
+        let (count, total) = timings.commands.entry(kind(path)).or_default();
+        *count += 1;
+        *total += took;
+    });
+}
+
+/// What the command at `path` does: the path without the session and the ids of
+/// elements, which are long, and unlike any name in it.
+fn kind(path: &str) -> String {
+    path.split('/')
+        .skip_while(|part| *part != "session")
+        .skip(2)
+        .filter(|part| !part.bytes().any(|b| b.is_ascii_digit() || b == b'.'))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `what` without a leading `Timed out after <duration> `.
 fn untimed(what: &str) -> &str {
     what.strip_prefix("Timed out after ")
@@ -149,7 +179,8 @@ fn untimed(what: &str) -> &str {
 }
 
 /// The lines a test's report gains under `--timings`, each indented and ending
-/// in a newline: its phases on one line, then its slowest waits, slowest first.
+/// in a newline: its phases on one line, then its slowest waits, slowest first,
+/// then the kinds of command that took longest.
 pub(crate) fn render(timings: &Timings) -> String {
     let mut out = String::new();
 
@@ -187,6 +218,26 @@ pub(crate) fn render(timings: &Timings) -> String {
         );
     }
 
+    if !timings.commands.is_empty() {
+        let (count, total) = timings
+            .commands
+            .values()
+            .fold((0, Duration::ZERO), |(n, sum), (count, took)| {
+                (n + count, sum + *took)
+            });
+        let mut kinds = timings.commands.iter().collect::<Vec<_>>();
+        kinds.sort_by_key(|(_, (_, took))| std::cmp::Reverse(*took));
+
+        _ = write!(out, "    commands {} ({count})", human(total));
+
+        for (index, (kind, (count, took))) in kinds.into_iter().take(SLOWEST).enumerate() {
+            let sep = if index == 0 { ": " } else { ", " };
+            _ = write!(out, "{sep}{kind} {} ({count})", human(*took));
+        }
+
+        out.push('\n');
+    }
+
     out
 }
 
@@ -206,7 +257,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use super::{Phase, Timings, Wait, active, phase, render, untimed, wait, within};
+    use super::{Phase, Timings, Wait, active, command, phase, render, untimed, wait, within};
 
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
@@ -244,6 +295,7 @@ mod tests {
                 (Phase::FixtureQuit, ms(0)),
             ],
             waits: Vec::new(),
+            ..Timings::default()
         };
 
         assert_eq!(
@@ -262,6 +314,7 @@ mod tests {
                 (Phase::Body, ms(180)),
             ],
             waits: Vec::new(),
+            ..Timings::default()
         };
 
         assert_eq!(
@@ -275,6 +328,7 @@ mod tests {
         let timings = Timings {
             phases: vec![(Phase::FixtureStart, ms(20)), (Phase::TabReset, ms(31))],
             waits: Vec::new(),
+            ..Timings::default()
         };
 
         assert_eq!(
@@ -303,6 +357,7 @@ mod tests {
         let timings = Timings {
             phases: vec![(Phase::Body, ms(4000))],
             waits,
+            ..Timings::default()
         };
 
         assert_eq!(
@@ -325,11 +380,36 @@ mod tests {
                     what: "acting on #once".to_owned(),
                 },
             ],
+            ..Timings::default()
         };
 
         assert_eq!(
             render(&timings),
             "    wait 150ms (1 attempt) acting on #once\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_are_counted_by_kind() {
+        const SESSION: &str = "/session/5f0c-a1";
+        let timings = Rc::new(RefCell::new(Timings::default()));
+
+        within(Some(&timings), async {
+            command(ms(5), &format!("{SESSION}/url"));
+            phase(Phase::Body, async {
+                command(ms(20), &format!("{SESSION}/element/f.1A.e.7/click"));
+                command(ms(30), &format!("{SESSION}/element/f.1A.e.9/click"));
+                command(ms(8), &format!("{SESSION}/element"));
+            })
+            .await;
+        })
+        .await;
+
+        let mut timings = timings.borrow_mut();
+        timings.phases.clear();
+        assert_eq!(
+            render(&timings),
+            "    commands 58ms (3): element click 50ms (2), element 8ms (1)\n"
         );
     }
 
