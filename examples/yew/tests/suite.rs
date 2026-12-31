@@ -109,15 +109,11 @@ impl App {
         driver.wait_text(testid("server"), &self.name).await?;
         driver.wait_text(testid("count"), "0").await?;
         driver.wait_text(testid("path"), path).await?;
-        // A wait that has to sleep watches the page.
-        let slept = std::cell::Cell::new(false);
+        // A wait that has to sleep watches the page, though not in its first
+        // sleeps where the page was slow to answer.
         driver
-            .wait_until("the second look", async || {
-                driver.count("body").await?;
-                Ok(slept.replace(true))
-            })
+            .wait_until("a wait to watch the page", async || watched(driver).await)
             .await?;
-        ensure!(watched(driver).await?, "the page is not watched for a wait");
         ensure!(driver.local_storage("count").await?.is_none());
         let replaced = driver
             .webdriver()
