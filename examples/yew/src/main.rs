@@ -68,6 +68,7 @@ fn app() -> Html {
 
     html! {
         <main>
+            <style>{"output { color: green; }"}</style>
             <button data-test="add" onclick={add}>{"Add"}</button>
             <button data-test="leak" onclick={leak}>{"Leak"}</button>
             <output data-test="count">{*count}</output>

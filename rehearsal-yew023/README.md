@@ -71,6 +71,14 @@ anything of `history`, `navigator`, `document`, `screen`, `performance`,
 prototypes that tests tend to replace, such as `fetch`, `open` and
 `WebSocket.prototype.send`. Other prototypes are not looked at.
 
+The page's own stylesheets are looked at too, those of its `<link>` and
+`<style>` elements and `document.adoptedStyleSheets`: rules added, removed or
+replaced, nested ones included, what `mediaText` says, whether a sheet is
+`disabled`, and how many properties a rule sets. What is not noticed is a
+property that was there and has another value, or another selector for the same
+rule. Nor is anything in a sheet that another one imports, and of a sheet from
+another origin only its own `disabled` and `mediaText` are seen.
+
 **State in a `static` or a `thread_local!` is neither reset nor noticed**, and
 a timer that was to change it may have been cancelled. Keep such state in a
 component or a context under the [`Stage`].

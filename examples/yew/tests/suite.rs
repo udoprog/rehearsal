@@ -17,6 +17,7 @@ use rehearsal::prelude::*;
 use rehearsal::{Config, Fixture, Frontend};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// The application, behind a server of its own for every test.
@@ -45,10 +46,11 @@ impl Fixture for App {
         let url = format!("http://{}", listener.local_addr()?);
         let dist: Arc<Path> = rehearsal::dist()?.into();
         let answer: Arc<str> = name.as_str().into();
+        let asked = watch::Sender::new(0);
 
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, dist.clone(), answer.clone()));
+                tokio::spawn(serve(stream, dist.clone(), answer.clone(), asked.clone()));
             }
         });
 
@@ -66,7 +68,16 @@ impl Fixture for App {
 }
 
 /// Answer one request: the server's name, a file, or the page.
-async fn serve(mut stream: TcpStream, dist: Arc<Path>, name: Arc<str>) -> Result<()> {
+///
+/// The page at `/late` has two stylesheets more, one of them from another origin.
+/// They are held back until the application has asked for the server's name, of
+/// which `asked` keeps count, so they are there only after the stage is.
+async fn serve(
+    mut stream: TcpStream,
+    dist: Arc<Path>,
+    name: Arc<str>,
+    asked: watch::Sender<u32>,
+) -> Result<()> {
     let mut request = Vec::new();
 
     while !request.ends_with(b"\r\n\r\n") {
@@ -75,10 +86,29 @@ async fn serve(mut stream: TcpStream, dist: Arc<Path>, name: Arc<str>) -> Result
 
     let request = String::from_utf8(request)?;
     let path = request.split(' ').nth(1).context("no path")?;
-    let path = path.split('?').next().unwrap_or_default();
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
 
     let (kind, body) = if path == "/api/name" {
+        asked.send_modify(|asked| *asked += 1);
         ("text/plain", name.as_bytes().to_vec())
+    } else if path == "/late.css" {
+        let before = query.parse::<u32>()?;
+        asked.subscribe().wait_for(|asked| *asked > before).await?;
+        ("text/css", b"main { margin: 0; }".to_vec())
+    } else if path == "/late" {
+        let page = tokio::fs::read_to_string(dist.join("index.html")).await?;
+        let port = stream.local_addr()?.port();
+        let before = *asked.borrow();
+        // The page does not wait for a sheet that is only for print before it
+        // runs its scripts.
+        let links = format!(
+            "<link rel=stylesheet media=print href=/late.css?{before} \
+                 onload=\"this.media = 'all'; \
+                 document.documentElement.dataset.staged = 'rehearsalStage' in window\"> \
+             <link rel=stylesheet media=print href=http://localhost:{port}/late.css?{before}> \
+             </head>"
+        );
+        ("text/html", page.replace("</head>", &links).into_bytes())
     } else {
         let file = dist.join(path.trim_start_matches('/'));
 
@@ -520,6 +550,113 @@ mod left_behind {
         Ok(())
     }
 
+    /// Each is named, and has the page loaded again.
+    pub async fn changed_stylesheets(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        const HIDE: &str = "document.styleSheets[0].insertRule('main { display: none; }', 0);";
+
+        fixture.is_fresh(driver, "/start").await?;
+
+        for (script, left) in [
+            (HIDE, "<style> 1"),
+            ("document.styleSheets[0].deleteRule(0);", "<style> 1"),
+            (
+                "document.styleSheets[0].cssRules[1].insertRule('main { color: red; }');",
+                "<style> 1",
+            ),
+            (
+                "document.styleSheets[0].cssRules[1].media.mediaText = 'all';",
+                "<style> 1",
+            ),
+            (
+                "document.styleSheets[0].cssRules[0].style.display = 'none';",
+                "<style> 1",
+            ),
+            ("document.styleSheets[0].disabled = true;", "<style> 1"),
+            ("document.querySelector('style').remove();", "<style> 1"),
+            (
+                "document.adoptedStyleSheets = [new CSSStyleSheet()];",
+                "document.adoptedStyleSheets",
+            ),
+        ] {
+            let before = loaded(driver).await?;
+            in_page(driver, script).await?;
+            let said = take_down(driver, true).await?;
+            let left = format!("a stylesheet changed: {left}");
+            ensure!(said == [left], "{script} left {said:?}");
+
+            driver.go(&format!("{}/start", fixture.url)).await?;
+            driver.wait_text(testid("server"), &fixture.name).await?;
+            ensure!(loaded(driver).await? != before, "{script} is still there");
+        }
+
+        // For the next test to find gone.
+        in_page(driver, HIDE).await
+    }
+
+    /// Neither what was put back nor what the application has of its own.
+    pub async fn stylesheets_as_they_were(
+        driver: &mut TestDriver,
+        fixture: &mut App,
+    ) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        in_page(
+            driver,
+            "const [sheet] = document.styleSheets; \
+             const [main, { media }] = sheet.cssRules; \
+             const { mediaText } = media; \
+             sheet.insertRule('main { display: none; }', 0); \
+             sheet.deleteRule(0); \
+             media.mediaText = 'all'; \
+             media.mediaText = mediaText; \
+             main.style.display = 'none'; \
+             main.style.display = ''; \
+             sheet.disabled = true; \
+             sheet.disabled = false; \
+             document.adoptedStyleSheets = [new CSSStyleSheet()]; \
+             document.adoptedStyleSheets = []; \
+             document.querySelector('main style').sheet.insertRule('b { color: red; }');",
+        )
+        .await?;
+        let said = take_down(driver, true).await?;
+        ensure!(said.is_empty(), "it left {said:?}");
+        Ok(())
+    }
+
+    /// Those that load after the stage is there are looked at from then on.
+    pub async fn late_stylesheets(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        driver.route(&format!("{}/late", fixture.url)).await?;
+
+        for (script, left) in [
+            ("", None),
+            (
+                "document.querySelector('link[media=all]').sheet.deleteRule(0);",
+                Some("a stylesheet changed: /late.css?"),
+            ),
+            (
+                "document.querySelector('link[media=print]').sheet.disabled = true;",
+                Some("a stylesheet changed: http://localhost:"),
+            ),
+        ] {
+            driver.reload().await?;
+            driver.wait_text(testid("server"), &fixture.name).await?;
+            ensure!(
+                driver.count("html[data-staged=true]").await? == 1,
+                "it loaded before the stage was there"
+            );
+            in_page(driver, script).await?;
+            let said = take_down(driver, true).await?;
+            let named = match (left, &said[..]) {
+                (None, []) => true,
+                (Some(left), [said]) => said.starts_with(left),
+                _ => false,
+            };
+            ensure!(named, "{script} left {said:?}");
+        }
+
+        Ok(())
+    }
+
     /// Neither what was put back nor what an application sets as it goes.
     pub async fn nothing(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
         fixture.is_fresh(driver, "/start").await?;
@@ -759,7 +896,7 @@ mod on_a_phone {
 rehearsal::harness! {
     App;
     in_place::{one, two, three},
-    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, stored, a_hold, a_replaced_function, replaced_functions, nothing, a_mark, helpers, a_size, a_closed_tab},
+    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, stored, a_hold, a_replaced_function, replaced_functions, changed_stylesheets, stylesheets_as_they_were, late_stylesheets, nothing, a_mark, helpers, a_size, a_closed_tab},
     going::{in_place, as_a_link_does, afresh_where_something_is_left},
     on_a_phone::{in_place, at_another_address},
 }

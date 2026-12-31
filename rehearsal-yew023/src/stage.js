@@ -221,6 +221,59 @@ function find(of, name) {
 
 const same = (a, b) => a === b || (!!a && !!b && a.value === b.value && a.get === b.get && a.set === b.set);
 
+/// What can be told of `sheet` and each of its rules, nested ones too, for much
+/// less than their text costs. Nothing where there is no sheet, as while it loads.
+function read(sheet) {
+  if (!sheet) return;
+  const said = [sheet, sheet.disabled, sheet.media.mediaText];
+  const add = rules => {
+    for (const rule of rules) {
+      const { cssRules, media, style } = rule;
+      said.push(rule, media?.mediaText, style?.length);
+      if (cssRules?.length) add(cssRules);
+    }
+  };
+  try {
+    add(sheet.cssRules);
+  } catch {
+    // It is of another origin.
+  }
+  return said;
+}
+
+/// The stylesheets that are on the page, and which of them changed since.
+function sheets() {
+  const were = new Map();
+  const adopted = () => [...document.adoptedStyleSheets ?? []].flatMap(read);
+  const had = adopted();
+  const elements = [...document.querySelectorAll("link, style")];
+
+  for (const element of elements) {
+    // One still loading is read once it is there, and again where the page has
+    // a handler that changes it then. Later loads are a test's doing.
+    const look = () => {
+      if (were.has(element) && document.readyState === "complete") return;
+      const said = read(element.sheet);
+      if (said) were.set(element, said);
+    };
+    element.addEventListener("load", look);
+    look();
+  }
+
+  const differ = (now, was) => now?.length !== was.length || was.some((of, n) => of !== now[n]);
+  const styles = elements.filter(({ localName }) => localName === "style");
+  const called = element => element.getAttribute("href")
+    ?? (element.id ? `<style#${element.id}>` : `<style> ${styles.indexOf(element) + 1}`);
+
+  return {
+    changed() {
+      const left = [...were].filter(([element, was]) => differ(read(element.sheet), was)).map(([element]) => called(element));
+      if (differ(adopted(), had)) left.push("document.adoptedStyleSheets");
+      return left.map(what => `a stylesheet changed: ${what}`);
+    },
+  };
+}
+
 /// What the page was before the application was first shown on it.
 function remember() {
   const { title } = document;
@@ -258,6 +311,7 @@ function remember() {
     ].map(([of, name]) => [`${of}.${name}`, window[of]?.prototype, name]),
   ].filter(([, of]) => of);
 
+  const styled = sheets();
   let own = [];
   let found = [];
 
@@ -289,7 +343,7 @@ function remember() {
         if (elements.has(element) || !elements.has(parent)) continue;
         left.push(`a <${localName}> in the ${parent.localName}${parent.id && `#${parent.id}`}`);
       }
-      return left;
+      return [...left, ...styled.changed()];
     },
     restore() {
       for (const [element, had] of attributes) {
