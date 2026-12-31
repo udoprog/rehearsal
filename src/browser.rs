@@ -12,12 +12,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::FutureExt;
+use reqwest::Url;
 use thirtyfour::error::WebDriverErrorInner;
 use thirtyfour::prelude::*;
 use tokio::time::{self, Duration};
 
 use crate::driver::{self, Driver, QUIT_TIMEOUT, STARTUP_TIMEOUT, with_cleanup};
 use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
+use crate::stage::Forward;
 use crate::timings::{Phase, phase};
 use crate::{Engine, Fixture, TestDriver};
 
@@ -85,6 +87,12 @@ pub(crate) struct Browser {
     pub(crate) driver: TestDriver,
     /// The tab the last [`Browser::reset`] opened.
     tab: Option<WindowHandle>,
+    /// Whether the application is reset in place where it can be; see
+    /// [`crate::Config::staged`].
+    pub(crate) staged: bool,
+    /// Whether the page the last test left is ready to show the application
+    /// again, for the next [`Browser::reset`].
+    cleared: bool,
     /// [`driver::oom_kills`] when the browser opened.
     pub(crate) oom_kills: Option<u64>,
     /// Its slot in the machine-wide budget, given back once everything above
@@ -184,6 +192,8 @@ impl Browser {
             oom_kills: driver::oom_kills(),
             slot: None,
             tab: None,
+            staged: crate::harness::staged(),
+            cleared: false,
             driver: TestDriver {
                 inner: driver,
                 wait_timeout: WAIT_TIMEOUT,
@@ -192,6 +202,7 @@ impl Browser {
                 watching: AtomicBool::new(false),
                 threw_before: Mutex::default(),
                 holding: Holding::default(),
+                forward: None,
                 downloads,
             },
         })
@@ -280,13 +291,108 @@ impl Browser {
         Ok(self.tab.as_ref() == Some(&kept))
     }
 
+    /// Take the application of the last test down in the page it is in, while
+    /// its server is still there, so that [`Browser::reset`] can show it again.
+    ///
+    /// Where that cannot be done, or the application left something behind, the
+    /// page is let go of, and the next one is loaded from another address: one
+    /// that nothing is stored for.
+    async fn clear_stage(&mut self) {
+        self.cleared = false;
+
+        if self.driver.forward.is_none() {
+            return;
+        }
+
+        let why = match phase(
+            Phase::StageDown,
+            crate::stage::down(&self.driver.inner, false),
+        )
+        .await
+        {
+            Ok(Some(left)) if left.is_empty() => {
+                self.cleared = true;
+                return;
+            }
+            Ok(Some(left)) => format!("the last test left {}", left.join(", ")),
+            Ok(None) => String::from("the last page has no stage"),
+            Err(error) => format!("{error:#}"),
+        };
+
+        tracing::info!("Loading a fresh page: {why}");
+        self.driver.forward = None;
+    }
+
+    /// Show the application again in the page [`Browser::clear_stage`] cleared,
+    /// now with `fixture` behind it. Answers `false`, having done nothing, where
+    /// the fixture's page cannot be shown there.
+    async fn reuse_stage<F: Fixture>(&mut self, fixture: &mut F, url: &Url) -> Result<bool> {
+        let Some(forward) = &mut self.driver.forward else {
+            return Ok(false);
+        };
+
+        if !forward.point(url).await {
+            return Ok(false);
+        }
+
+        let Some(at) = forward.through(url) else {
+            return Ok(false);
+        };
+
+        phase(Phase::TabReset, async {
+            empty_dir(self.driver.downloads.path())?;
+            self.driver.set_window_size(WINDOW.0, WINDOW.1).await
+        })
+        .await?;
+        phase(Phase::FixturePrepare, fixture.prepare(&mut self.driver)).await?;
+
+        let shown = phase(
+            Phase::StageUp,
+            crate::stage::up(&self.driver.inner, crate::stage::path(&at), false),
+        )
+        .await?;
+
+        // Preparing the browser may have taken it to another page.
+        if !shown {
+            phase(Phase::Goto, self.driver.inner.goto(at.as_str())).await?;
+        }
+
+        Ok(true)
+    }
+
+    /// Ready the browser for a test and go to `fixture`'s page: in the page the
+    /// last test left where that was cleared, and on a fresh tab otherwise.
+    ///
+    /// Answers whether the page was kept.
+    async fn reset<F: Fixture>(&mut self, fixture: &mut F) -> Result<bool> {
+        let url = match self.staged {
+            true => fixture.url().parse::<Url>().ok(),
+            false => None,
+        };
+
+        if let Some(url) = &url
+            && std::mem::take(&mut self.cleared)
+            && self.reuse_stage(fixture, url).await?
+        {
+            return Ok(true);
+        }
+
+        self.driver.forward = match &url {
+            Some(url) => Forward::open(url).await?,
+            None => None,
+        };
+
+        self.load(fixture).await?;
+        Ok(false)
+    }
+
     /// Put the browser on a fresh tab, let `fixture` prepare it, then go to
     /// the fixture's page.
     ///
     /// The preceding document is closed rather than navigated away from. A
     /// WebDriver navigation leaves session history behind; long runs showed
     /// memory growth that closing the previous tab removed.
-    async fn reset<F: Fixture>(&mut self, fixture: &mut F) -> Result<()> {
+    async fn load<F: Fixture>(&mut self, fixture: &mut F) -> Result<()> {
         self.clear_state();
         phase(Phase::TabReset, async {
             // Input is let go of on the old page, so that the fresh one hears
@@ -305,7 +411,7 @@ impl Browser {
         })
         .await?;
         phase(Phase::FixturePrepare, fixture.prepare(&mut self.driver)).await?;
-        let url = fixture.url();
+        let url = self.driver.address(&fixture.url());
         phase(Phase::Goto, self.driver.inner.goto(&url)).await?;
         Ok(())
     }
@@ -579,15 +685,21 @@ pub(crate) async fn run_one<F: Fixture>(
         let recycled = phase(Phase::FixtureRecycle, async {
             let kept = browser.keep_page().await;
             began = time::Instant::now();
-            Ok(kept? && prev.recycle(&mut browser.driver, &setup).await?)
+            let kept = kept?;
+            let recycled = kept && prev.recycle(&mut browser.driver, &setup).await?;
+            Ok((kept, recycled))
         })
         .await;
 
         match recycled {
-            Ok(true) => {
+            Ok((_, true)) => {
                 recycled_fixture = Some(prev);
             }
-            Ok(false) => {
+            Ok((kept, false)) => {
+                if kept {
+                    browser.clear_stage().await;
+                }
+
                 if let Err(error) = phase(Phase::FixtureQuit, prev.quit()).await {
                     warnings.push(error.context("quitting the previous fixture"));
                 }
@@ -639,16 +751,16 @@ pub(crate) async fn run_one<F: Fixture>(
     };
 
     let prepared = if recycled {
-        browser.reset_recycled().await
+        browser.reset_recycled().await.map(|()| true)
     } else {
         browser.reset(&mut fixture).await
     };
 
     let result = match prepared {
-        Ok(()) => {
+        Ok(kept) => {
             phase(
                 Phase::Body,
-                drive_one(browser, &mut fixture, recycled, start, limit),
+                drive_one(browser, &mut fixture, kept, start, limit),
             )
             .await
         }
@@ -722,7 +834,7 @@ fn write_chain(errors: &mut String, label: &str, error: &anyhow::Error) -> std::
 async fn drive_one<F: Fixture>(
     browser: &mut Browser,
     fixture: &mut F,
-    recycled: bool,
+    kept: bool,
     start: crate::harness::Start<F>,
     limit: Option<Duration>,
 ) -> Result<()> {
@@ -761,8 +873,8 @@ async fn drive_one<F: Fixture>(
     };
 
     match outcome {
-        // A recycled page may still be watched for a test before this one.
-        Ok(Ok(Ok(()))) if recycled && !driver.watching.load(Ordering::Relaxed) => Ok(()),
+        // A page that was kept may still be watched for a test before this one.
+        Ok(Ok(Ok(()))) if kept && !driver.watching.load(Ordering::Relaxed) => Ok(()),
         Ok(Ok(Ok(()))) => driver.ensure_no_errors().await,
         Ok(Ok(result)) => result,
         Ok(Err(panicked)) => bail!("the test panicked: {}", panic_message(&panicked)),

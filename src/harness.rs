@@ -33,6 +33,9 @@ static HEADED: OnceLock<bool> = OnceLock::new();
 /// Whether each test's report says where its time went.
 static TIMINGS: OnceLock<bool> = OnceLock::new();
 
+/// Whether the suite is staged, and `--fresh-pages` does not say otherwise.
+static STAGED: OnceLock<bool> = OnceLock::new();
+
 /// Which browser this run drives, decided once for the same reason.
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
@@ -56,6 +59,11 @@ pub(crate) fn headed() -> bool {
         Some(&headed) => headed,
         None => switch_from(false, std::env::var_os("E2E_HEADED").as_deref()),
     }
+}
+
+/// Whether the application is reset in place between tests.
+pub(crate) fn staged() -> bool {
+    STAGED.get().copied().unwrap_or(false)
 }
 
 /// Whether this run reports each test's timings, as `--timings` and
@@ -446,6 +454,7 @@ impl<F: Fixture> Suite<F> {
             options.headed,
             std::env::var_os("E2E_HEADED").as_deref(),
         ));
+        _ = STAGED.set(self.config.staged && !options.fresh_pages);
         _ = TIMINGS.set(switch_from(
             options.timings,
             std::env::var_os("E2E_TIMINGS").as_deref(),
@@ -2681,6 +2690,11 @@ struct Options {
     /// fixture, the tab, the test itself, and its slowest waits.
     #[arg(long)]
     timings: bool,
+
+    /// Load a fresh page for every test, though the suite resets the
+    /// application in place.
+    #[arg(long)]
+    fresh_pages: bool,
 
     /// How long to wait for another runner holding the same lock to finish.
     /// Zero waits for ever.

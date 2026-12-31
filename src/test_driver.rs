@@ -51,12 +51,32 @@ pub struct TestDriver {
     /// watched them, oldest first.
     pub(crate) threw_before: Mutex<Vec<String>>,
     pub(crate) holding: Holding,
+    /// The address the page is loaded through, while the suite is
+    /// [staged](crate::Config::staged).
+    pub(crate) forward: Option<crate::stage::Forward>,
 }
 
 impl TestDriver {
     /// Files saved by this browser, cleared before each test and removed when it closes.
     pub fn downloads(&self) -> &std::path::Path {
         self.downloads.path()
+    }
+
+    /// **`url`, an address on the fixture, as the page is loaded from it.**
+    ///
+    /// The two differ only where the suite is [staged](crate::Config::staged),
+    /// which is when to go through this for [`TestDriver::webdriver`].
+    pub fn address(&self, url: &str) -> String {
+        let through = self
+            .forward
+            .as_ref()
+            .zip(url.parse().ok())
+            .and_then(|(forward, url)| forward.through(&url));
+
+        match through {
+            Some(url) => url.into(),
+            None => url.to_owned(),
+        }
     }
 
     /// What this browser's test was last waiting for, for the runner to hang

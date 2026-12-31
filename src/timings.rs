@@ -36,6 +36,10 @@ pub(crate) enum Phase {
     FixtureStart,
     /// [`Fixture::recycle`](crate::Fixture::recycle).
     FixtureRecycle,
+    /// Taking the application down in the page it is in.
+    StageDown,
+    /// Showing the application afresh in the page it was taken down in.
+    StageUp,
     /// Swapping in a fresh tab and sizing the window.
     TabReset,
     /// [`Fixture::prepare`](crate::Fixture::prepare).
@@ -56,6 +60,8 @@ impl Phase {
             Phase::SessionCreate => "session",
             Phase::FixtureStart => "fixture start",
             Phase::FixtureRecycle => "recycle",
+            Phase::StageDown => "stage down",
+            Phase::StageUp => "stage up",
             Phase::TabReset => "reset",
             Phase::FixturePrepare => "prepare",
             Phase::Goto => "goto",

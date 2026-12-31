@@ -1,0 +1,238 @@
+//! A suite whose application is reset in place between tests.
+//!
+//! ```text
+//! cargo test -p yew-example
+//! cargo test -p yew-example -- --timings
+//! cargo test -p yew-example -- --timings --fresh-pages
+//! ```
+//!
+//! It needs `trunk` and the `wasm32-unknown-unknown` target.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rehearsal::prelude::*;
+use rehearsal::{Config, Fixture, Frontend};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+/// The application, behind a server of its own for every test.
+struct App {
+    url: String,
+    /// What this server answers with, which no other does.
+    name: String,
+    server: JoinHandle<()>,
+}
+
+impl Fixture for App {
+    type Setup = ();
+
+    fn config() -> Config {
+        Config::default()
+            .about("Browser tests of an application in a stage.")
+            .frontend(Frontend::Trunk(PathBuf::from("examples/yew")))
+            .staged()
+    }
+
+    async fn start((): ()) -> Result<Self> {
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+
+        let name = format!("server-{}", STARTED.fetch_add(1, Ordering::Relaxed));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let dist: Arc<Path> = rehearsal::dist()?.into();
+        let answer: Arc<str> = name.as_str().into();
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve(stream, dist.clone(), answer.clone()));
+            }
+        });
+
+        Ok(Self { url, name, server })
+    }
+
+    fn url(&self) -> String {
+        format!("{}/start", self.url)
+    }
+
+    async fn quit(self) -> Result<()> {
+        self.server.abort();
+        Ok(())
+    }
+}
+
+/// Answer one request: the server's name, a file, or the page.
+async fn serve(mut stream: TcpStream, dist: Arc<Path>, name: Arc<str>) -> Result<()> {
+    let mut request = Vec::new();
+
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(stream.read_u8().await?);
+    }
+
+    let request = String::from_utf8(request)?;
+    let path = request.split(' ').nth(1).context("no path")?;
+    let path = path.split('?').next().unwrap_or_default();
+
+    let (kind, body) = if path == "/api/name" {
+        ("text/plain", name.as_bytes().to_vec())
+    } else {
+        let file = dist.join(path.trim_start_matches('/'));
+
+        match file.extension().and_then(|kind| kind.to_str()) {
+            Some("js") => ("text/javascript", tokio::fs::read(file).await?),
+            Some("wasm") => ("application/wasm", tokio::fs::read(file).await?),
+            _ => ("text/html", tokio::fs::read(dist.join("index.html")).await?),
+        }
+    };
+
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    Ok(())
+}
+
+impl App {
+    /// Check that nothing of any other test is here.
+    async fn is_fresh(&self, driver: &TestDriver, path: &str) -> Result<()> {
+        driver.wait_text(testid("server"), &self.name).await?;
+        driver.wait_text(testid("count"), "0").await?;
+        driver.wait_text(testid("path"), path).await?;
+        ensure!(driver.local_storage("count").await?.is_none());
+        ensure!(driver.webdriver().title().await? == "Counter");
+        Ok(())
+    }
+}
+
+fn testid(name: &str) -> By {
+    By::Css(format!("[data-test={name}]"))
+}
+
+/// When the page was loaded, which tells one load from another.
+async fn loaded(driver: &TestDriver) -> Result<f64> {
+    let at = driver
+        .webdriver()
+        .execute("return performance.timeOrigin;", Vec::new())
+        .await?;
+    at.json().as_f64().context("when the page was loaded")
+}
+
+/// Each finds the application fresh, and leaves it anything but.
+mod in_place {
+    use super::*;
+
+    pub async fn count_up(driver: &TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        driver.watch_for_errors().await?;
+
+        for count in ["1", "2", "3"] {
+            driver.press_nth(testid("add"), 0).await?;
+            driver.wait_text(testid("count"), count).await?;
+        }
+
+        // For the next test to find gone.
+        driver
+            .webdriver()
+            .execute(
+                "document.title = 'Left'; document.body.className = 'left'; \
+                 history.pushState(null, '', '/left');",
+                Vec::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn one(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        count_up(driver, fixture).await
+    }
+
+    pub async fn two(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        count_up(driver, fixture).await
+    }
+
+    pub async fn three(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        count_up(driver, fixture).await
+    }
+}
+
+/// What the application or a test leaves on the page does not reach the next.
+mod left_behind {
+    use super::*;
+
+    pub async fn a_timer(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        driver.press_nth(testid("leak"), 0).await
+    }
+
+    pub async fn a_hold(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        driver.hold_fetches("").await
+    }
+
+    pub async fn a_mark(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        ensure!(!driver.page_kept().await?, "marked by another test");
+        driver.mark_page().await
+    }
+
+    pub async fn a_closed_tab(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        let driver = driver.webdriver();
+        let tab = driver.new_tab().await?;
+        driver.close_window().await?;
+        driver.switch_to_window(tab).await?;
+        Ok(())
+    }
+}
+
+/// Going to another address.
+mod going {
+    use super::*;
+
+    /// Going to another address keeps what the page stores and the page itself.
+    pub async fn in_place(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        let before = loaded(driver).await?;
+        driver.press_nth(testid("add"), 0).await?;
+        driver.wait_text(testid("count"), "1").await?;
+
+        driver.go(&format!("{}/next", fixture.url)).await?;
+        driver.wait_text(testid("path"), "/next").await?;
+        driver.wait_text(testid("count"), "1").await?;
+        driver.wait_text(testid("server"), &fixture.name).await?;
+        let staged = !std::env::args().any(|arg| arg == "--fresh-pages");
+        ensure!((loaded(driver).await? == before) == staged);
+
+        driver.webdriver().back().await?;
+        let at = driver.webdriver().current_url().await?;
+        ensure!(at.path() == "/start", "back at {at}");
+        Ok(())
+    }
+
+    /// Something left behind has the page loaded instead.
+    pub async fn afresh_where_something_is_left(
+        driver: &mut TestDriver,
+        fixture: &mut App,
+    ) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        let before = loaded(driver).await?;
+        driver.press_nth(testid("leak"), 0).await?;
+        driver.go(&format!("{}/next", fixture.url)).await?;
+        driver.wait_text(testid("path"), "/next").await?;
+        ensure!(loaded(driver).await? != before, "the page was kept");
+        Ok(())
+    }
+}
+
+rehearsal::harness! {
+    App;
+    in_place::{one, two, three},
+    left_behind::{a_timer, a_hold, a_mark, a_closed_tab},
+    going::{in_place, afresh_where_something_is_left},
+}

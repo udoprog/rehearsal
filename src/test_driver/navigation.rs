@@ -112,16 +112,61 @@ impl TestDriver {
     /// Go to `url` and [wait for `page`](Self::wait_page), returning the
     /// address of the page the test was on before. This leaves the frame
     /// [`Self::in_frame`] entered.
+    ///
+    /// Where the suite is [staged](crate::Config::staged), an address on the
+    /// fixture is shown in the page the browser is already in if it can be.
+    /// What the page stores is kept, as it is when a page is loaded.
     pub async fn visit(&self, url: &str, page: &str) -> Result<String> {
         let framed = self.hosts_frame().await?;
         let was = self.page_address(framed).await?;
 
         tracing::trace!(url, %was, page, "Visiting");
 
-        self.keep_errors().await?;
-        self.inner.goto(url).await?;
+        self.go(url).await?;
         self.wait_page(page).await?;
         Ok(was.to_string())
+    }
+
+    /// Go to `url`, in the page the browser is in where it has a stage and
+    /// nothing is left on it, and by loading it otherwise. A test watching for
+    /// errors goes on watching.
+    pub async fn go(&self, url: &str) -> Result<()> {
+        tracing::trace!(url, "Going");
+        self.keep_errors().await?;
+
+        let url = self.address(url);
+
+        if !self.show_in_place(&url).await? {
+            self.inner.goto(&url).await?;
+        }
+
+        self.rewatch().await
+    }
+
+    /// Show `url` in the page the browser is in. Answers `false` where it has
+    /// to be loaded instead.
+    async fn show_in_place(&self, url: &str) -> Result<bool> {
+        let (Some(forward), Ok(to)) = (&self.forward, url.parse::<Url>()) else {
+            return Ok(false);
+        };
+
+        self.inner.enter_default_frame().await?;
+        let at = self.inner.current_url().await?;
+
+        if !forward.is_at(&to) || !forward.is_at(&at) {
+            return Ok(false);
+        }
+
+        match crate::stage::down(&self.inner, true).await? {
+            Some(left) if left.is_empty() => {
+                crate::stage::up(&self.inner, crate::stage::path(&to), true).await
+            }
+            Some(left) => {
+                tracing::debug!("Loading {url}: the page has {}", left.join(", "));
+                Ok(false)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Wait for a visible element whose `data-window` is `window`, then watch

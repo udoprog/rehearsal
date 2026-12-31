@@ -1,0 +1,20 @@
+[package]
+name = "rehearsal-yew023"
+version = "0.1.0"
+authors = ["John-John Tedro <udoprog@tedro.se>"]
+edition = "2024"
+rust-version = "1.89"
+description = """
+Reset a Yew application in place between the browser tests of rehearsal.
+"""
+documentation = "https://docs.rs/rehearsal-yew023"
+readme = "README.md"
+repository = "https://github.com/udoprog/rehearsal"
+license = "MIT OR Apache-2.0"
+keywords = ["browser", "e2e", "testing", "wasm", "yew"]
+categories = ["development-tools::testing", "wasm", "web-programming"]
+
+[dependencies]
+js-sys = "0.3.108"
+wasm-bindgen = "0.2.131"
+yew = "0.23.0"

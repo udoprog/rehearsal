@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "rehearsal-yew023", "examples/yew"]
+default-members = ["."]
+
 [package]
 name = "rehearsal"
 version = "0.1.0"

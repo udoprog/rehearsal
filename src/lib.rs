@@ -150,6 +150,7 @@
 //! | `--ignored` | Run only the tests declared `#[ignore]`. |
 //! | `--last-session`, `--session NAME` | Run only what did not pass in that session, tests declared `#[ignore]` included. Passes when nothing is left. |
 //! | `--timeout SECONDS` | How long one test may run. Defaults to [`Config::timeout`], else 30; 0 waits for ever. |
+//! | `--fresh-pages` | Load a fresh page for every test, though the suite is [staged](Config::staged). |
 //! | `--timings` | Under each test, how long each phase took (browser open, fixture start, recycle and quit, tab reset, [`Fixture::prepare`], navigation, the test itself) and its slowest waits. |
 //! | `--grace SECONDS` | How long a running test is given to finish after Ctrl-C, SIGTERM or SIGHUP. Defaults to 30. A second signal ends the run at once. |
 //! | `--lock target\|project\|none` | Which other runs this one waits for: those in the same build directory (the default), every worktree of the Git project, or none. |
@@ -221,6 +222,7 @@ mod output;
 mod page_file;
 mod run_lock;
 mod sessions;
+mod stage;
 mod test_driver;
 mod timings;
 
@@ -335,6 +337,7 @@ pub struct Config {
     pub(crate) frontend_env: Vec<(OsString, OsString)>,
     pub(crate) lock: String,
     pub(crate) sessions: String,
+    pub(crate) staged: bool,
     pub(crate) timeout: Option<u16>,
 }
 
@@ -346,6 +349,7 @@ impl Default for Config {
             frontend_env: Vec::new(),
             lock: String::from("rehearsal.lock"),
             sessions: String::from("e2e-sessions"),
+            staged: false,
             timeout: None,
         }
     }
@@ -387,6 +391,30 @@ impl Config {
     /// build directory name one each, or each picks up the other's runs.
     pub fn sessions_dir(mut self, name: impl Into<String>) -> Self {
         self.sessions = name.into();
+        self
+    }
+
+    /// The application is wrapped in a stage, such as `Stage` from
+    /// [`rehearsal-yew023`]: between tests it is taken down and shown afresh in the
+    /// page it is already in, instead of its page being loaded again.
+    ///
+    /// Every test still gets a fixture of its own. What the browser stores for
+    /// the page is cleared between them. Where the last test or the application
+    /// left something behind that would reach the next, the run says what it
+    /// was and loads a fresh page, as it does where there is no stage.
+    /// `--fresh-pages` does so for every test.
+    ///
+    /// The page is loaded through an address that stays the same from test to
+    /// test and leads to the fixture under way, so **the page is not at
+    /// [`Fixture::url`]**. [`TestDriver::visit`] takes an address on the fixture
+    /// all the same, and shows it in the page it is already in where it can;
+    /// for [`TestDriver::webdriver`], [`TestDriver::address`] says what it is
+    /// to the page. A fixture that is not plain HTTP on this machine has its
+    /// pages loaded from where it is.
+    ///
+    /// [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023
+    pub fn staged(mut self) -> Self {
+        self.staged = true;
         self
     }
 
