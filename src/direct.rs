@@ -47,11 +47,19 @@ const DIALOG_OPENED: &str = "browsingContext.userPromptOpened";
 /// press is not an ordinary one or would not land on it.
 ///
 /// The browser presses a point, which something sliding has left by the time
-/// the press arrives. So where an animation may be moving the element, it is
-/// looked at a frame apart until it stays where it is, which one that never
-/// ends is not waited for. Only frames that tell count: an animation that has
-/// just begun has moved nothing yet, and a frame may come with no time gone. None
-/// may come at all, as in a tab behind another, and then it is not pressed here.
+/// the press arrives. So where time may be moving the element, it is looked at a
+/// frame apart until it stays where it is, which an animation that never ends is
+/// not waited for. A frame tells little where the animation has just begun, and
+/// has moved nothing yet, or where no time has gone. But three with nothing moved
+/// are enough whatever they tell, as some animations are forever about to begin.
+///
+/// A page out of sight draws no frames, though what is on it moves, so there a
+/// timer stands in for them. Where they are late otherwise, it is not pressed
+/// here.
+///
+/// What scrolling moves, and not time, says that it is running for as long as it
+/// is there. It matters only once the element was scrolled to, and is in its
+/// place a frame later.
 const FIND: &str = r#"
 const [using, what, index] = arguments;
 let el = what;
@@ -68,43 +76,58 @@ const place = () => {
     const box = el.getClientRects()[0];
     return box && [middle(box.left, box.right, innerWidth), middle(box.top, box.bottom, innerHeight)];
 };
-const press = () => {
+const after = (time, then) => AbortSignal.timeout(time).addEventListener('abort', then);
+const frame = () => new Promise(done => {
+    if (document.hidden) after(16, () => done(true));
+    else requestAnimationFrame(() => done(true));
+    after(100, () => done(false));
+});
+const press = async () => {
     const root = el.getRootNode();
     let at = place();
     if (!at) return false;
     if (!root.elementsFromPoint(...at).includes(el)) {
         el.scrollIntoView({ behavior: 'instant', block: 'end', inline: 'nearest' });
+        if (scrolled && !await frame()) return false;
         at = place();
+        if (!at) return false;
     }
     return el.contains(root.elementFromPoint(...at)) && at;
 };
-const still = /^(offset|computedOffset|easing|composite|opacity|visibility|fill|stroke|filter)$|color|shadow|background|outline|decoration/i;
-const moves = animation => animation.playState === 'running'
-    && animation.effect.getKeyframes().some(frame => Object.keys(frame).some(name => !still.test(name)));
-const moving = [];
+const still = /^(offset|computedOffset|easing|composite|opacity|visibility|fill|stroke|filter)$|color|shadow|background|outline|decoration|overscroll/i;
+const moves = animation => animation.effect.getKeyframes().some(frame => Object.keys(frame).some(name => !still.test(name)));
+const found = [];
 for (let at = el; at; at = at.assignedSlot ?? at.parentNode ?? at.host) {
-    if (at.nodeType === Node.ELEMENT_NODE) moving.push(...at.getAnimations().filter(moves));
+    if (at.nodeType === Node.ELEMENT_NODE) found.push(...at.getAnimations().filter(moves));
 }
+const timed = animation => animation.timeline instanceof DocumentTimeline;
+const scrolled = found.some(animation => animation.timeline && !timed(animation));
+const moving = found.filter(animation => timed(animation) && animation.playState === 'running');
 if (!moving.length) return press();
 const endless = moving.some(animation => animation.effect.getComputedTiming().endTime === Infinity);
-const over = AbortSignal.timeout(1000);
-const frame = () => new Promise(done => {
-    requestAnimationFrame(() => done(true));
-    over.addEventListener('abort', () => done(false));
-});
 const look = () => {
-    if (moving.some(animation => animation.pending)) return null;
     const box = el.getBoundingClientRect();
-    return { x: box.x + box.width / 2, y: box.y + box.height / 2, time: document.timeline.currentTime };
+    return {
+        x: box.x + box.width / 2,
+        y: box.y + box.height / 2,
+        time: document.timeline.currentTime,
+        begun: !moving.some(animation => animation.pending),
+    };
 };
 return (async () => {
+    const over = AbortSignal.timeout(1000);
     let was = look();
+    let rested = 0;
     while (!over.aborted && await frame()) {
         const now = look();
-        if (was && now) {
-            if (now.time - was.time < 5) continue;
-            if (Math.hypot(now.x - was.x, now.y - was.y) < 1) return press();
+        const tells = now.time - was.time >= 5;
+        if (Math.hypot(now.x - was.x, now.y - was.y) >= 1) {
             if (endless) return false;
+            rested = 0;
+        } else {
+            rested += 1;
+            if (rested === 3 || (tells && was.begun && now.begun)) return press();
+            if (was.begun && !tells) continue;
         }
         was = now;
     }

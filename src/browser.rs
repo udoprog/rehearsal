@@ -1757,7 +1757,13 @@ mod browser_tests {
                 return Ok(());
             }
 
-            for _ in 0..10 {
+            for time in 0..13 {
+                // No frames are drawn there, and it slides all the same.
+                if time == 10 {
+                    driver.inner.minimize_window().await?;
+                    ensure!(eval(driver, "return document.hidden;").await? == true);
+                }
+
                 eval(
                     driver,
                     "slides.animate([{ transform: 'translateY(700px)' }, { transform: 'none' }], \
@@ -1767,6 +1773,93 @@ mod browser_tests {
                 driver.press_nth("#slides", 0).await?;
                 let pressed = eval(driver, "return pressed.splice(0);").await?;
                 ensure!(pressed == serde_json::json!(["slides"]), "{pressed}");
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    const ANIMATED: &str = r#"<!doctype html>
+        <style>
+        .box {
+            width: 200px; height: 60px; overflow: auto;
+            animation: contain linear, contain linear; animation-timeline: scroll(self x), scroll(self y);
+        }
+        #driven { animation: shift linear; animation-timeline: scroll(nearest); }
+        #pulse, #beats { display: inline-block; animation: pulse 1s infinite; }
+        #filled { animation: shift 1ms forwards; }
+        #paused { animation: shift 1s infinite paused; }
+        #instant { animation: shift 0s both; }
+        #late { animation: shift 1s 1000s both; }
+        #revealed { animation: reveal linear both; animation-timeline: view(); animation-range: entry; }
+        @keyframes contain { from, to { overscroll-behavior: contain; } }
+        @keyframes shift { to { transform: translateY(3px); } }
+        @keyframes pulse { to { transform: scale(1.3); } }
+        @keyframes reveal { from { transform: translateY(150px); } }
+        </style>
+        <div class="box"><button id="fits">fits</button></div>
+        <div class="box"><button id="overflows">overflows</button><div style="height: 900px"></div></div>
+        <div class="box"><button id="driven">driven</button></div>
+        <button id="around">around <i id="pulse">o</i></button>
+        <button id="beats">beats</button> <button id="filled">filled</button> <button id="paused">paused</button>
+        <button id="instant">instant</button> <button id="late">late</button>
+        <button id="pending">pending</button> <button id="timeless">timeless</button>
+        <div style="height: 2000px"></div><button id="revealed">revealed</button><div style="height: 900px"></div>
+        <script>
+        window.pressed = [];
+        addEventListener("click", e => pressed.push(e.target.closest("button")?.id));
+        const shift = [{ transform: "none" }, { transform: "translateY(300px)" }];
+        const restarted = pending.animate(shift, 9000);
+        const restart = () => { restarted.cancel(); restarted.play(); requestAnimationFrame(restart); };
+        restart();
+        new Animation(new KeyframeEffect(timeless, shift, 9000), null).play();
+        </script>"#;
+
+    /// An animation may say that it is running and move nothing, for ever.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn what_does_not_move_is_pressed_at_once() -> Result<()> {
+        use tokio::time::{Duration, Instant};
+
+        on_served(ANIMATED, async |driver| {
+            let Some(direct) = &driver.direct else {
+                return Ok(());
+            };
+
+            let page = driver.inner.handle();
+
+            for id in [
+                "fits",
+                "overflows",
+                "driven",
+                "around",
+                "beats",
+                "filled",
+                "paused",
+                "instant",
+                "late",
+                "pending",
+                "timeless",
+                "revealed",
+            ] {
+                let by = format!("#{id}");
+                let mut fastest = Duration::MAX;
+
+                for _ in 0..3 {
+                    eval(driver, "scrollTo(0, 0);").await?;
+                    let began = Instant::now();
+                    let came = direct.press(page, Target::Nth(By::Css(&*by), 0)).await?;
+                    fastest = fastest.min(began.elapsed());
+                    ensure!(came == Press::Pressed, "{id}: {came:?}");
+                }
+
+                let pressed = eval(driver, "return pressed.splice(0);").await?;
+                ensure!(
+                    pressed == serde_json::json!([id, id, id]),
+                    "{id}: {pressed}"
+                );
+                ensure!(fastest < Duration::from_millis(100), "{id}: {fastest:?}");
             }
 
             Ok(())
