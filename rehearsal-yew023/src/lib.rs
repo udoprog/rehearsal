@@ -9,6 +9,8 @@
 //! WebAssembly, which is most of what a short test costs. A [`Stage`] takes the
 //! application down and mounts it afresh in the page that is already there.
 //!
+//! <br>
+//!
 //! ## Usage
 //!
 //! Wrap the whole application in a [`Stage`]:
@@ -33,6 +35,8 @@
 //!
 //! Where no test drives the browser, a [`Stage`] only shows its children.
 //!
+//! <br>
+//!
 //! ## What is reset
 //!
 //! Everything under the [`Stage`] is dropped and created again, so component
@@ -51,6 +55,7 @@
 //! [`Config::staged`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 //! [`rehearsal`]: https://docs.rs/rehearsal
 //! [Yew]: https://yew.rs
+//! [`Stage`]: https://docs.rs/rehearsal-yew023/latest/rehearsal_yew023/struct.Stage.html
 
 #![warn(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
