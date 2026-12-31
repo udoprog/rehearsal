@@ -381,12 +381,21 @@ impl Engine {
         reduced_motion: Option<bool>,
         scale: Option<f64>,
     ) -> Result<Capabilities> {
+        let (width, height) = crate::harness::window_size();
+
         match self {
             Engine::Firefox => {
                 let mut caps = DesiredCapabilities::firefox();
 
                 if !headed {
                     caps.add_arg("--headless")?;
+                }
+
+                // Sizing a window that is there already takes Firefox some
+                // 250 ms the first time.
+                for (name, size) in [("--width", width), ("--height", height)] {
+                    caps.add_arg(name)?;
+                    caps.add_arg(&size.to_string())?;
                 }
 
                 let mut prefs = FirefoxPreferences::new();
