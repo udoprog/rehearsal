@@ -69,6 +69,8 @@ export function install(show) {
       history[push ? "pushState" : "replaceState"](null, "", path);
       await new Promise(done => { upped = done; show(true); });
     },
+    // The sockets the application has open, for the runner to close.
+    sockets: () => started.sockets(),
   });
 
   page.settle();
@@ -149,7 +151,7 @@ function track() {
     window[name] = class extends Real {
       constructor(...args) {
         super(...args);
-        live.set(`held ${ids++}`, { what: `${what} ${args[0] ?? ""}`.trim(), open: () => open(this) });
+        live.set(`held ${ids++}`, { what: `${what} ${args[0] ?? ""}`.trim(), held: this, open: () => open(this) });
       }
     };
     Object.defineProperty(window[name], "name", { value: name });
@@ -203,6 +205,10 @@ function track() {
     },
     cancel() {
       for (const [id, { cancel }] of live) if (cancel) { cancel(); live.delete(id); }
+    },
+    /// The sockets that are open or opening.
+    sockets() {
+      return [...live.values()].filter(({ held, open }) => held instanceof WebSocket && open()).map(({ held }) => held);
     },
     left() {
       for (const [id, { open }] of live) if (open && !open()) live.delete(id);

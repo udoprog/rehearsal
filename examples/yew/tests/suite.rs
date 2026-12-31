@@ -811,6 +811,29 @@ mod left_behind {
         driver.mark_page().await
     }
 
+    /// A socket opened before the driver was asked about any, and quiet since, is
+    /// closed with the others.
+    pub async fn a_quiet_socket(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+
+        // It takes the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let open = format!(
+            "new WebSocket('ws://{}/').onclose = \
+                 () => {{ document.documentElement.dataset.socket = 'closed'; }};",
+            listener.local_addr()?
+        );
+        in_page(driver, &open).await?;
+
+        driver.disconnect_websockets().await?;
+
+        if staged() {
+            driver.find_one_by("html[data-socket=closed]").await?;
+        }
+
+        Ok(())
+    }
+
     pub async fn a_size(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
         fixture.is_fresh(driver, "/start").await?;
         let (width, height) = TestDriver::PHONE;
@@ -956,7 +979,7 @@ mod on_a_phone {
 rehearsal::harness! {
     App;
     in_place::{one, two, three},
-    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, stored, a_hold, a_replaced_function, replaced_functions, changed_stylesheets, stylesheets_as_they_were, late_stylesheets, disabled_stylesheets, nothing, a_mark, helpers, a_size, a_closed_tab},
+    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, stored, a_hold, a_replaced_function, replaced_functions, changed_stylesheets, stylesheets_as_they_were, late_stylesheets, disabled_stylesheets, nothing, a_mark, helpers, a_quiet_socket, a_size, a_closed_tab},
     going::{in_place, as_a_link_does, afresh_where_something_is_left},
     on_a_phone::{in_place, at_another_address},
 }

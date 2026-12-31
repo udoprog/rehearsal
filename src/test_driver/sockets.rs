@@ -24,7 +24,7 @@ macro_rules! sockets {
              const unwrap = keep(window, 'WebSocket'); \
              const unpatch = keep(Real.prototype, 'send'); \
              const send = Real.prototype.send; \
-             const s = { sockets: new Set(), held: [], hold: null, refusing: false, send }; \
+             const s = { sockets: new Set(window.rehearsalStage?.sockets?.()), held: [], hold: null, refusing: false, send }; \
              const wrapped = window.WebSocket = new Proxy(Real, { \
                  construct(target, args, newTarget) { \
                      const socket = Reflect.construct(target, args, newTarget); \
@@ -119,8 +119,9 @@ impl TestDriver {
     /// The first of the `WebSocket` calls in a page, this or any other,
     /// patches `WebSocket.prototype.send` and wraps the `WebSocket`
     /// constructor, so the sockets they know are those the page opens from
-    /// then on and those it sends on from then on; one opened before and
-    /// quiet since is not known. Tracking is idempotent. The patched `send`
+    /// then on and those it sends on from then on. One opened before and
+    /// quiet since is known only where the suite is staged. Tracking is
+    /// idempotent. The patched `send`
     /// calls the `send` in place when it was installed, so
     /// [`Self::delay_websocket_sends`] composes with it only when it is
     /// installed after, and undone before this ends.
