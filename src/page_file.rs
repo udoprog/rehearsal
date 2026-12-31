@@ -86,10 +86,13 @@ pub(crate) fn encode<'a>(files: impl IntoIterator<Item = &'a PageFile>) -> serde
 }
 
 /// The JavaScript function making a `DataTransfer` of what [`encode`] gave.
+///
+/// A character at a time takes Firefox a second and a half for a file of 45 MB.
 pub(crate) const FILE_LIST: &str = "const fileList = files => { \
      const data = new DataTransfer(); \
      for (const [name, encoded] of files) { \
-         const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0)); \
+         const bytes = Uint8Array.fromBase64?.(encoded) \
+             ?? Uint8Array.from(atob(encoded), c => c.charCodeAt(0)); \
          data.items.add(new File([bytes], name)); \
      } \
      return data; \
