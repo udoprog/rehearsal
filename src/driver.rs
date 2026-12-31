@@ -251,6 +251,12 @@ impl Drop for OwnedProcess {
     }
 }
 
+/// Tells pages in Chrome of a mouse and nothing else: a hover type of 2 is one
+/// that hovers, and a pointer type of 4 a fine one. Without it a headless Chrome
+/// says it has no pointing device at all, and a page shows its touch layout.
+const CHROME_MOUSE: &str = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,\
+     primaryPointerType=4,availablePointerTypes=4";
+
 /// A browser this suite knows how to drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
@@ -402,6 +408,11 @@ impl Engine {
 
                 if !headed {
                     caps.add_arg("--headless=new")?;
+                    caps.add_arg(CHROME_MOUSE)?;
+                    // WebGL drawn on the CPU where Chrome uses no GPU, which
+                    // it otherwise refuses. It is called unsafe because it is
+                    // not meant for untrusted pages, and a suite opens its own.
+                    caps.add_arg("--enable-unsafe-swiftshader")?;
                 }
 
                 if dark.is_some() {
@@ -937,6 +948,29 @@ mod tests {
                 .filter(|arg| [REDUCE, NORMAL].contains(arg))
                 .collect::<Vec<_>>();
             assert_eq!(given, expected, "{motion:?}");
+        }
+    }
+
+    /// A headed Chrome has the mouse and the graphics of the machine it is on.
+    #[test]
+    fn only_a_headless_chrome_is_given_a_mouse_and_webgl() {
+        for headed in [false, true] {
+            let caps = Engine::Chrome
+                .with_preferences(headed, None, None, None)
+                .unwrap();
+            // A headed one may be given no options at all.
+            let given = caps
+                .get("goog:chromeOptions")
+                .and_then(|options| options["args"].as_array())
+                .map_or(&[][..], Vec::as_slice);
+
+            for arg in [
+                "--headless=new",
+                "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+                "--enable-unsafe-swiftshader",
+            ] {
+                assert_eq!(given.iter().any(|a| a == arg), !headed, "{arg}");
+            }
         }
     }
 

@@ -417,6 +417,7 @@ mod suite {
             double_click_by_is_off_centre,
             context_click_opens_the_context_menu,
             hover_rests_the_pointer,
+            a_page_is_told_of_a_mouse,
             middle_click_presses_the_middle_button,
             press_nth_presses_by_index,
             context_press_nth_right_clicks_by_index,
@@ -561,6 +562,7 @@ mod suite {
         },
         canvas::{
             canvas_size_reads_the_three_sizes,
+            chrome_draws_webgl2,
             canvas_columns_scans_what_is_drawn,
             drawn_inside_sees_what_stands_over_a_point,
             drawn_inside_refuses_an_unfinite_point,

@@ -178,6 +178,22 @@ pub async fn context_click_opens_the_context_menu(
     Ok(())
 }
 
+/// A page otherwise shows its touch layout.
+pub async fn a_page_is_told_of_a_mouse(driver: &mut TestDriver, pages: &mut Pages) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    for query in [
+        "(hover: hover)",
+        "(any-hover: hover)",
+        "(pointer: fine)",
+        "(any-pointer: fine)",
+    ] {
+        let told = crate::eval(driver, &format!("return matchMedia('{query}').matches;")).await?;
+        ensure!(told == true, "{query} is {told}");
+    }
+    Ok(())
+}
+
 pub async fn hover_rests_the_pointer(driver: &mut TestDriver, pages: &mut Pages) -> Result<()> {
     pages.open(driver, &PAGE).await?;
 

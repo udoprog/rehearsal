@@ -179,6 +179,10 @@
 //! | `--max-browsers N` | How many browsers every rehearsal run of this user on the machine may have open at once between them; 0 is no limit. Defaults to the memory available when the run starts over about 1 GiB a Firefox or 512 MiB a Chrome, at least 1 (4 where that cannot be read, off Linux). Runs only share a budget as far as they agree on its size. |
 //! | `--max-browsers-wait SECONDS` | How long opening a browser waits for a slot in that budget before the run stops, leaving what is left not run. Defaults to 300; 0 waits for ever. |
 //!
+//! A headless Chrome is given a mouse and WebGL2, as a desktop browser has them.
+//! Pages match `(hover: hover)` and `(pointer: fine)`, and WebGL is drawn on the
+//! CPU where Chrome uses no GPU. With `--headed`, it has what the machine has.
+//!
 //! | Variable | |
 //! |---|---|
 //! | `E2E_HEADED` | As `--headed`. |
