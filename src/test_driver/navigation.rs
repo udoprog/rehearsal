@@ -642,6 +642,8 @@ impl TestDriver {
     /// Load `url` in the frame the window's document hosts, or the page the
     /// frame shows again without one, and enter the frame.
     async fn load_in_frame(&self, url: Option<&str>) -> Result<()> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
+
         let replaced = self
             .inner
             .execute(

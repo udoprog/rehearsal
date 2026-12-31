@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -212,10 +212,11 @@ impl Browser {
 
         let url = format!("http://{}", webdriver.address);
         let engine = webdriver.engine();
+        let loads = Arc::<AtomicUsize>::default();
         let connected = webdriver
             .during(deadline, "startup", async {
                 let session = Arc::<direct::Session>::default();
-                let client = waking::Client::new(session.clone())?;
+                let client = waking::Client::new(session.clone(), loads.clone())?;
                 let open = |caps| WebDriver::builder(&url, caps).client(client.clone());
 
                 if !caps.contains_key(BIDI) {
@@ -271,6 +272,7 @@ impl Browser {
                 threw_before: Mutex::default(),
                 holding: Holding::default(),
                 direct,
+                loads,
                 forward: None,
                 viewport,
                 log,

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -1038,6 +1039,9 @@ pub(crate) trait Seat: Sized {
     /// What the test running in it last asked to wait for.
     fn waiting(&self) -> crate::Waiting;
 
+    /// How many pages it has loaded.
+    fn loads(&self) -> usize;
+
     /// Run one test in it, optionally reusing `kept` from the previous passing
     /// test.
     async fn run<F: Fixture>(
@@ -1055,6 +1059,10 @@ pub(crate) trait Seat: Sized {
 impl Seat for crate::Browser {
     fn waiting(&self) -> crate::Waiting {
         self.driver.waiting()
+    }
+
+    fn loads(&self) -> usize {
+        self.driver.loads.load(Ordering::Relaxed)
     }
 
     async fn run<F: Fixture>(
@@ -1207,7 +1215,7 @@ async fn worker_with<F: Fixture, B: Seat, O: std::future::Future<Output = Result
                     .result
                     .map_err(|original| crate::driver::with_cleanup(original, Err(error)));
             }
-        } else if keeps_browser(used) {
+        } else if keeps_browser(used, open.loads()) {
             browser = Some((open, outcome.fixture));
         } else {
             if let Some(fixture) = outcome.fixture {
@@ -1267,10 +1275,11 @@ mod lifecycle_tests {
 
     #[test]
     fn a_browser_is_replaced_once_it_has_run_its_course() {
-        assert!(keeps_browser(1));
-        assert!(keeps_browser(BROWSER_LIFE - 1));
-        assert!(!keeps_browser(BROWSER_LIFE));
-        assert!(!keeps_browser(BROWSER_LIFE + 1));
+        assert!(keeps_browser(1, 1));
+        assert!(keeps_browser(BROWSER_LIFE - 1, BROWSER_LOADS - 1));
+        assert!(!keeps_browser(BROWSER_LIFE, 1));
+        assert!(!keeps_browser(1, BROWSER_LOADS));
+        assert!(!keeps_browser(1, BROWSER_LOADS + 1));
     }
 
     fn queue() -> Rc<RefCell<VecDeque<Test<Nothing>>>> {
@@ -1297,6 +1306,10 @@ mod lifecycle_tests {
     impl Seat for Stand {
         fn waiting(&self) -> crate::Waiting {
             crate::Waiting::default()
+        }
+
+        fn loads(&self) -> usize {
+            0
         }
 
         async fn run<F: Fixture>(
@@ -1534,6 +1547,10 @@ mod lifecycle_tests {
     impl Seat for Slow {
         fn waiting(&self) -> crate::Waiting {
             crate::Waiting::default()
+        }
+
+        fn loads(&self) -> usize {
+            0
         }
 
         async fn run<F: Fixture>(
@@ -1849,6 +1866,10 @@ mod lifecycle_tests {
     impl Seat for RecycleStand {
         fn waiting(&self) -> crate::Waiting {
             crate::Waiting::default()
+        }
+
+        fn loads(&self) -> usize {
+            0
         }
 
         async fn run<F: Fixture>(
@@ -2428,25 +2449,32 @@ fn commentary(listing: bool) -> Box<dyn std::io::Write> {
     }
 }
 
-/// How many tests one browser takes before it is replaced.
+/// How many pages one browser loads before it is replaced.
 ///
-/// A browser is reused between tests, and every test navigates it to a fresh
-/// port. What that costs is not paid back: the pages behind it stay in session
-/// history, each holding its own copy of an unoptimised bundle, and past about
-/// thirty of them Firefox stops being able to find room for the next one -
+/// What a loaded page costs is not paid back once it is left: its copy of an
+/// unoptimised bundle stays for as long as its tab does and longer, and past
+/// about thirty of them Firefox stops being able to find room for the next one -
 /// `WebAssembly.compile` answers `InternalError: out of memory`, `init` never
 /// finishes, and the page mounts nothing at all. Measured, the drops came at 34,
 /// 37 and 40 navigations at `--parallel 2`, and at 50 with a single browser,
 /// which is the point: halving how many browsers are alive at once did not
 /// prevent it, so what accumulates is per browser and not machine-wide. Twenty
-/// is comfortably clear of the shallowest of those, and costs one browser start
-/// per twenty tests.
-const BROWSER_LIFE: usize = 20;
+/// is comfortably clear of the shallowest of those.
+const BROWSER_LOADS: usize = 20;
+
+/// How many tests one browser takes before it is replaced, however few pages it
+/// has loaded.
+///
+/// A page kept from test to test, staged or recycled, takes little more memory
+/// for each, about 1 MB where its bundle is 30. This is for what such a page
+/// keeps that nobody sees, and for loads that are not counted, as those of a
+/// link that is followed are not.
+const BROWSER_LIFE: usize = 200;
 
 /// Whether a browser that has just carried a test through is kept for the next
-/// one, given how many it has carried already.
-fn keeps_browser(used: usize) -> bool {
-    used < BROWSER_LIFE
+/// one, given how many it has carried and how many pages it has loaded.
+fn keeps_browser(used: usize, loads: usize) -> bool {
+    used < BROWSER_LIFE && loads < BROWSER_LOADS
 }
 
 /// What the run calls itself: the package under test while cargo runs it, and

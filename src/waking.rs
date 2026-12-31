@@ -13,10 +13,11 @@
 use std::cell::Cell;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use http::{Request, Response};
+use http::{Method, Request, Response};
 use serde_json::{Value, json};
 use thirtyfour::error::{WebDriverError, WebDriverErrorInner, WebDriverResult};
 use thirtyfour::session::handle::SessionHandle;
@@ -281,22 +282,36 @@ fn asks_page(path: &str) -> bool {
         || command.starts_with("alert/"))
 }
 
+/// Whether the WebDriver command at `path` has the browser load a page.
+fn loads_page(method: &Method, path: &str) -> bool {
+    method == Method::POST && matches!(direct::command(path), "url" | "refresh")
+}
+
 /// The HTTP client of a WebDriver session, noting for [`noting`] what is asked
-/// through it, and for `session` what becomes of it.
+/// through it, for `session` what becomes of it, and in `loads` how many pages
+/// it had the browser load.
 #[derive(Clone)]
 pub(crate) struct Client {
     inner: reqwest::Client,
     session: Arc<direct::Session>,
+    loads: Arc<AtomicUsize>,
 }
 
 impl Client {
-    pub(crate) fn new(session: Arc<direct::Session>) -> reqwest::Result<Self> {
+    pub(crate) fn new(
+        session: Arc<direct::Session>,
+        loads: Arc<AtomicUsize>,
+    ) -> reqwest::Result<Self> {
         // What `thirtyfour` gives a client of its own.
         let inner = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
 
-        Ok(Self { inner, session })
+        Ok(Self {
+            inner,
+            session,
+            loads,
+        })
     }
 }
 
@@ -307,6 +322,10 @@ impl HttpClient for Client {
         let path = request.uri().path();
         let asks = asks_page(path);
         let sent = self.session.sending(request.method(), path, request.body());
+
+        if loads_page(request.method(), path) {
+            self.loads.fetch_add(1, Ordering::Relaxed);
+        }
 
         if asks {
             // Said at once, for a look that gives up on the answer.
@@ -340,12 +359,13 @@ impl HttpClient for Client {
 
 #[cfg(test)]
 mod tests {
+    use http::Method;
     use thirtyfour::error::{
         WebDriverError, WebDriverErrorInfo, WebDriverErrorInner, WebDriverResult,
     };
     use tokio::time::{Duration, Instant};
 
-    use super::{Sleeps, asks_page, lengthened, met_dialog, note, noting};
+    use super::{Sleeps, asks_page, lengthened, loads_page, met_dialog, note, noting};
     use crate::POLL_INTERVAL;
 
     #[tokio::test(start_paused = true)]
@@ -440,5 +460,15 @@ mod tests {
 
         assert_eq!(outer, Some(slow));
         assert_eq!(noting(async {}).await.1, None);
+    }
+
+    #[test]
+    fn a_page_is_loaded_by_going_to_it_and_by_refreshing() {
+        let loads = |method, command| loads_page(&method, &format!("/session/1/{command}"));
+
+        assert!(loads(Method::POST, "url"));
+        assert!(loads(Method::POST, "refresh"));
+        assert!(!loads(Method::GET, "url"));
+        assert!(!loads(Method::POST, "execute/async"));
     }
 }

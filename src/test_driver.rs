@@ -1,8 +1,8 @@
 //! [`TestDriver`], the browser a test is handed, and its methods group by
 //! group.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Result, bail, ensure};
 use thirtyfour::prelude::*;
@@ -78,6 +78,9 @@ pub struct TestDriver {
     /// The address the page is loaded through, while the suite is
     /// [staged](crate::Config::staged).
     pub(crate) forward: Option<crate::stage::Forward>,
+    /// How many pages this browser has loaded, but for those a page went to by
+    /// itself.
+    pub(crate) loads: Arc<AtomicUsize>,
     /// What sizes a page without a frame, where the suite is
     /// [staged](crate::Config::staged) and the browser can.
     pub(crate) viewport: Option<self::viewport::Viewport>,
