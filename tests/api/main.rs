@@ -37,6 +37,7 @@ mod scroll;
 mod sockets;
 mod storage;
 mod style;
+mod text;
 mod waits;
 mod wheel;
 
@@ -73,6 +74,7 @@ const PAGES: &[&Page] = &[
     &sockets::PAGE,
     &storage::PAGE,
     &style::PAGE,
+    &text::PAGE,
     &waits::PAGE,
     &wheel::PAGE,
 ];
@@ -394,6 +396,10 @@ mod suite {
             enabled_and_disabled_read_their_own_attributes,
             find_all_attrs_reads_every_match,
             bands_measure_what_is_drawn,
+        },
+        text::{
+            text_is_what_webdriver_reads,
+            text_reads_only_what_shows,
         },
         input::{
             send_keys_and_clear_edit_a_field,

@@ -256,6 +256,7 @@ mod run_lock;
 mod sessions;
 mod stage;
 mod test_driver;
+mod text;
 mod timings;
 mod waking;
 

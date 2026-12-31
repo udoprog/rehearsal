@@ -281,7 +281,9 @@ impl TestElement {
     /// [`Config::reduced_motion`]: crate::Config::reduced_motion
     pub async fn text(&self) -> Result<String> {
         tracing::trace!("Getting element text");
-        Ok(self.inner.text().await?)
+
+        let mut texts = crate::text::texts(self.inner.handle(), &[&self.inner]).await?;
+        texts.pop().context("the text of an element")
     }
 
     /// **The element's text without the isolation marks Fluent puts around

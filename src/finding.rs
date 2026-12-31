@@ -463,13 +463,14 @@ macro_rules! common {
         /// [`Config::reduced_motion`](crate::Config::reduced_motion).
         #[inline]
         pub async fn find_all_texts(&self, by: impl IntoBy) -> Result<Vec<String>> {
-            let mut texts = Vec::new();
+            let items = self.find_all(by.into_by()).await?;
 
-            for item in self.find_all(by.into_by()).await? {
-                texts.push(item.text().await?);
-            }
+            let Some(first) = items.first() else {
+                return Ok(Vec::new());
+            };
 
-            Ok(texts)
+            let elements = items.iter().map(|item| &item.inner).collect::<Vec<_>>();
+            crate::text::texts(first.inner.handle(), &elements).await
         }
 
         /// Find an element by xpath.
