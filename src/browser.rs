@@ -21,6 +21,7 @@ use crate::actions::actions;
 use crate::direct::{self, Direct};
 use crate::driver::{self, Driver, QUIT_TIMEOUT, STARTUP_TIMEOUT, with_cleanup};
 use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
+use crate::page_log::{Entry, PageLog};
 use crate::stage::{Forward, HISTORY_LIMIT};
 use crate::test_driver::viewport::{self, Viewport};
 use crate::timings::{Phase, phase};
@@ -209,7 +210,7 @@ impl Browser {
                 let open = |caps| WebDriver::builder(&url, caps).client(client.clone());
 
                 if !caps.contains_key(BIDI) {
-                    return Ok((open(caps).await?, None, None));
+                    return Ok((open(caps).await?, None, None, None));
                 }
 
                 match open(caps.clone()).await {
@@ -221,20 +222,24 @@ impl Browser {
                             }
                             _ => None,
                         };
-                        Ok((driver, viewport, direct))
+                        let log = match viewport {
+                            Some(_) => PageLog::connect(&driver).await,
+                            None => None,
+                        };
+                        Ok((driver, viewport, direct, log))
                     }
                     Err(error) if refused(&error) => {
                         caps.remove(BIDI);
                         caps.remove(DIALOGS);
                         let driver = open(caps).await?;
                         viewport::unavailable(error);
-                        Ok((driver, None, None))
+                        Ok((driver, None, None, None))
                     }
                     Err(error) => Err(error.into()),
                 }
             })
             .await;
-        let (driver, viewport, direct) = match connected {
+        let (driver, viewport, direct, log) = match connected {
             Ok(connected) => connected,
             Err(error) => return Err(with_cleanup(error, webdriver.terminate().await)),
         };
@@ -258,6 +263,7 @@ impl Browser {
                 direct,
                 forward: None,
                 viewport,
+                log,
                 downloads,
             },
         })
@@ -268,6 +274,13 @@ impl Browser {
         self.driver.waiting.clear();
         self.driver.watching.store(false, Ordering::Relaxed);
         self.driver.threw_before().clear();
+    }
+
+    /// Have what pages wrote until now be of no concern to the next test.
+    fn forget_log(&self) {
+        if let Some(log) = &self.driver.log {
+            log.begin();
+        }
     }
 
     /// Let go of the input the last test left held, and close every window but
@@ -493,7 +506,10 @@ impl Browser {
                 self.abandon_windows(error).await?;
                 Ok(false)
             }
-            Ok(kept) => Ok(self.tab.as_ref() == Some(&kept)),
+            Ok(kept) => {
+                self.forget_log();
+                Ok(self.tab.as_ref() == Some(&kept))
+            }
         }
     }
 
@@ -597,6 +613,7 @@ impl Browser {
             self.driver.set_window_size(WINDOW.0, WINDOW.1).await
         })
         .await?;
+        self.forget_log();
         phase(Phase::FixturePrepare, fixture.prepare(&mut self.driver)).await?;
 
         let shown = phase(
@@ -620,6 +637,8 @@ impl Browser {
     ///
     /// Answers whether the page was kept.
     async fn reset<F: Fixture>(&mut self, fixture: &mut F) -> Result<bool> {
+        self.forget_log();
+
         let url = match self.staged {
             true => fixture.url().parse::<Url>().ok(),
             false => None,
@@ -660,6 +679,7 @@ impl Browser {
             self.driver.set_window_size(WINDOW.0, WINDOW.1).await
         })
         .await?;
+        self.forget_log();
         phase(Phase::FixturePrepare, fixture.prepare(&mut self.driver)).await?;
         let url = self.driver.address(&fixture.url());
         phase(Phase::Goto, self.driver.inner.goto(&url)).await?;
@@ -1068,9 +1088,16 @@ pub(crate) async fn run_one<F: Fixture>(
         };
     };
 
+    // Ahead of the server going away, which pages may have words for as well.
+    let mut errors = String::new();
+    let _ = write_thrown(&mut errors, &browser.driver.errors_behind(&error).await);
     let fixture_result = phase(Phase::FixtureQuit, fixture.quit()).await;
 
     if let Some(mark) = browser.death(&error) {
+        let error = match errors.is_empty() {
+            true => error,
+            false => error.context(errors.trim_end().to_owned()),
+        };
         let mut error = went_away(browser, mark, error);
 
         if let Err(quit) = fixture_result {
@@ -1085,7 +1112,6 @@ pub(crate) async fn run_one<F: Fixture>(
         };
     }
 
-    let mut errors = String::new();
     let _ = write_chain(&mut errors, "Test error", &error);
 
     if let Err(quit_error) = fixture_result {
@@ -1098,6 +1124,23 @@ pub(crate) async fn run_one<F: Fixture>(
         warnings,
         took,
     }
+}
+
+/// The errors of a test's pages, ahead of the failure they may be behind.
+fn write_thrown(errors: &mut String, thrown: &[Entry]) -> std::fmt::Result {
+    if thrown.is_empty() {
+        return Ok(());
+    }
+
+    writeln!(errors, "The page threw or wrote as errors:")?;
+
+    for entry in thrown {
+        for line in entry.to_string().lines().filter(|line| !line.is_empty()) {
+            writeln!(errors, "  {line}")?;
+        }
+    }
+
+    Ok(())
 }
 
 /// One failure of a test's report: `label` and what the error says, then every
@@ -3104,6 +3147,253 @@ mod browser_tests {
         .await;
 
         close(browser, result).await
+    }
+
+    /// An application in a stage, on a page of its own with a policy of its own,
+    /// that goes wrong when told to.
+    struct Faulty {
+        url: String,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Faulty {
+        const SCRIPT: &str = "\
+            const on = (id, run) => document.getElementById(id).addEventListener('click', run);\
+            on('panic', () => {\
+                console.error('panicked at src/app.rs:1:2: the reason');\
+                throw new Error('unreachable executed');\
+            });\
+            on('repeat', () => {\
+                for (let n = 0; n < 3; n++) console.error('again');\
+                console.warn('only a warning');\
+            });\
+            window.rehearsalStage = {\
+                down: async () => '[]',\
+                up: async path => history.replaceState(null, '', path),\
+            };";
+    }
+
+    impl Fixture for Faulty {
+        /// The Content-Security-Policy of its page.
+        type Setup = &'static str;
+
+        async fn start(policy: &'static str) -> Result<Self> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/", listener.local_addr()?);
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut request = [0; 8192];
+                        _ = stream.read(&mut request).await;
+                        let (kind, body) = match request.starts_with(b"GET /app.js ") {
+                            true => ("text/javascript", Self::SCRIPT),
+                            false => (
+                                "text/html",
+                                "<!doctype html><body><button id='panic'>panic</button>\
+                                 <button id='repeat'>repeat</button>\
+                                 <script src='/app.js'></script>",
+                            ),
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\n\
+                             content-security-policy: {policy}\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        _ = stream.write_all(answer.as_bytes()).await;
+                    });
+                }
+            });
+
+            Ok(Self { url, server })
+        }
+
+        fn url(&self) -> String {
+            self.url.clone()
+        }
+
+        async fn quit(self) -> Result<()> {
+            self.server.abort();
+            Ok(())
+        }
+    }
+
+    /// Wait for what never comes.
+    async fn give_up(driver: &TestDriver) -> Result<()> {
+        let within = tokio::time::Duration::from_millis(100);
+        driver
+            .wait_until_within(within, "the answer", async || Ok(false))
+            .await
+    }
+
+    /// Where each of `parts` is in `report`, which has them in this order.
+    fn ensure_in_order(report: &str, parts: &[&str]) -> Result<()> {
+        let mut rest = report;
+
+        for part in parts {
+            let (_, after) = rest
+                .split_once(part)
+                .with_context(|| format!("no {part:?} in its place in:\n{report}"))?;
+            rest = after;
+        }
+
+        Ok(())
+    }
+
+    /// Only the timeout would say nothing of why.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_failed_test_names_what_its_page_threw() -> Result<()> {
+        for policy in ["", "script-src 'self'"] {
+            let mut browser = open_staged().await?;
+
+            let result = async {
+                let ran = run_one::<Faulty>(
+                    &mut browser,
+                    None,
+                    |driver, _| {
+                        Box::pin(async move {
+                            driver.press_nth("#panic", 0).await?;
+                            driver.press_nth("#repeat", 0).await?;
+                            give_up(driver).await
+                        })
+                    },
+                    policy,
+                    None,
+                )
+                .await;
+                let report = format!("{:#}", ran.result.err().context("it passed")?);
+                ensure_in_order(
+                    &report,
+                    &[
+                        "The page threw or wrote as errors:\n",
+                        "panicked at src/app.rs:1:2: the reason",
+                        "unreachable executed",
+                        "3 times: again",
+                        "Test error: Timed out",
+                        "the answer",
+                    ],
+                )?;
+                ensure!(!report.contains("only a warning"), "{report}");
+                Ok(())
+            }
+            .await;
+
+            close(browser, result).await?;
+        }
+
+        Ok(())
+    }
+
+    /// An error a page writes at the very end of one test, which passes, is not
+    /// in the report of the next, which is in the same page. Nor is one that test
+    /// was told to forget.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn an_error_is_not_in_the_report_of_the_next_test() -> Result<()> {
+        let mut browser = open_staged().await?;
+
+        let result = async {
+            let mut kept = None;
+
+            for _ in 0..10 {
+                let ran = run_one::<Faulty>(
+                    &mut browser,
+                    kept.take(),
+                    |driver, _| {
+                        Box::pin(async move {
+                            eval(driver, "document.title = 'kept';").await?;
+                            driver.press_nth("#panic", 0).await
+                        })
+                    },
+                    "",
+                    None,
+                )
+                .await;
+                ran.result.context("an error failed a test")?;
+                kept = ran.fixture;
+            }
+
+            let next = run_one::<Faulty>(
+                &mut browser,
+                kept,
+                |driver, _| {
+                    Box::pin(async move {
+                        let title = driver.inner.title().await?;
+                        ensure!(title == "kept", "the page was loaded again");
+                        driver.press_nth("#panic", 0).await?;
+                        driver.forget_errors().await?;
+                        driver.press_nth("#repeat", 0).await?;
+                        anyhow::bail!("at once")
+                    })
+                },
+                "",
+                None,
+            )
+            .await;
+            let report = format!("{:#}", next.result.err().context("it passed")?);
+            ensure_in_order(&report, &["3 times: again", "Test error: at once"])?;
+            ensure!(!report.contains("panicked"), "{report}");
+            Ok(())
+        }
+        .await;
+
+        close(browser, result).await
+    }
+
+    /// A browser that is not staged has only the test's own watch to go by.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_failed_test_names_what_its_own_watch_heard() -> Result<()> {
+        for watches in [true, false] {
+            let mut browser = open().await?;
+
+            let result = async {
+                let ran = run_one::<Faulty>(
+                    &mut browser,
+                    None,
+                    match watches {
+                        true => |driver, _| {
+                            Box::pin(async move {
+                                driver.watch_for_errors().await?;
+                                driver.press_nth("#panic", 0).await?;
+                                give_up(driver).await
+                            })
+                        },
+                        false => |driver, _| {
+                            Box::pin(async move {
+                                driver.press_nth("#panic", 0).await?;
+                                give_up(driver).await
+                            })
+                        },
+                    },
+                    "",
+                    None,
+                )
+                .await;
+                let report = format!("{:#}", ran.result.err().context("it passed")?);
+
+                if watches {
+                    let parts = [
+                        "the reason",
+                        "unreachable executed",
+                        "Test error: Timed out",
+                    ];
+                    return ensure_in_order(&report, &parts);
+                }
+
+                ensure!(report.starts_with("Test error: Timed out"), "{report}");
+                Ok(())
+            }
+            .await;
+
+            close(browser, result).await?;
+        }
+
+        Ok(())
     }
 
     /// `Fixture::prepare` runs on the fresh tab before the first navigation,

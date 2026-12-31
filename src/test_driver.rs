@@ -10,6 +10,7 @@ use tokio::time::{self, Duration};
 
 use crate::direct::Direct;
 use crate::finding::common;
+use crate::page_log::PageLog;
 use crate::{Holding, IntoBy, TestElement, Waiting};
 
 mod attributes;
@@ -80,6 +81,9 @@ pub struct TestDriver {
     /// What sizes a page without a frame, where the suite is
     /// [staged](crate::Config::staged) and the browser can.
     pub(crate) viewport: Option<self::viewport::Viewport>,
+    /// What hears the errors of every page, where the suite is
+    /// [staged](crate::Config::staged) and the browser tells of them.
+    pub(crate) log: Option<PageLog>,
 }
 
 impl TestDriver {

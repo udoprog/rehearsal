@@ -4,9 +4,14 @@
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail, ensure};
+use tokio::time;
 
+use crate::page_log::{Entry, SETTLE_TIMEOUT};
 use crate::test_driver::keep;
 use crate::{TestDriver, TestElement};
+
+/// What comes ahead of what a page threw, in the words of a failure.
+const THREW: &str = "the page threw: ";
 
 impl TestDriver {
     /// Capture clipboard writes in this page without accessing the system clipboard.
@@ -126,6 +131,8 @@ impl TestDriver {
     /// [`Self::reopen_with`], [`Self::in_second_tab`] and
     /// [`Self::in_second_window`] start it again on the page they arrive at,
     /// and a test that never asked for it is left unwatched by them.
+    ///
+    /// A test that fails for another reason is reported with what it heard.
     pub async fn watch_for_errors(&self) -> Result<()> {
         if !self.watching.load(Ordering::Relaxed) {
             self.forget_stale_errors().await?;
@@ -286,6 +293,11 @@ impl TestDriver {
             )
             .await?;
         self.threw_before().clear();
+
+        if let Some(log) = &self.log {
+            log.begin();
+        }
+
         Ok(())
     }
 
@@ -296,9 +308,39 @@ impl TestDriver {
     /// before a step that would hide what went wrong.
     pub async fn ensure_no_errors(&self) -> Result<()> {
         match self.error_seen().await? {
-            Some(threw) => bail!("the page threw: {threw}"),
+            Some(threw) => bail!("{THREW}{threw}"),
             None => Ok(()),
         }
+    }
+
+    /// What the pages of this test threw or wrote as errors, oldest first, for
+    /// the report of it failing with `error`, which may name some already.
+    ///
+    /// Without a connection to hear them over, that is what the test's own watch
+    /// has heard, if it began one.
+    pub(crate) async fn errors_behind(&self, error: &anyhow::Error) -> Vec<Entry> {
+        let mut entries = match &self.log {
+            Some(log) => log.take().await,
+            None if self.watching.load(Ordering::Relaxed) => {
+                let seen = time::timeout(SETTLE_TIMEOUT, self.error_seen()).await;
+                let seen = seen.ok().and_then(Result::ok).flatten();
+                seen.map(|said| Entry { said, times: 1 })
+                    .into_iter()
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+
+        let error = format!("{error:#}");
+
+        if let Some((_, named)) = error.split_once(THREW) {
+            entries.retain(|entry| {
+                let first = entry.said.lines().next();
+                !named.lines().any(|line| Some(line) == first)
+            });
+        }
+
+        entries
     }
 
     /// **Start counting what changes in the document under `element`**: every

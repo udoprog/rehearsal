@@ -247,6 +247,7 @@ pub mod harness;
 mod lib_tests;
 mod output;
 mod page_file;
+mod page_log;
 mod run_lock;
 mod sessions;
 mod stage;
@@ -467,6 +468,12 @@ impl Config {
     ///
     /// In Chrome [`TestElement::click`] and [`TestDriver::press_nth`] send an
     /// ordinary press over WebDriver BiDi, which takes a fraction of the time.
+    ///
+    /// A test that fails is reported with what its pages threw or wrote with
+    /// `console.error` until then, whether it watches for errors or not and
+    /// whatever their Content-Security-Policy. A test that passes is not failed
+    /// for it. Where the suite is not staged, or the browser has no WebDriver
+    /// BiDi, only what [`TestDriver::watch_for_errors`] heard is reported.
     ///
     /// **An `alert`, `confirm` or `prompt` stays open until the test answers
     /// it**, through [`TestDriver::webdriver`]. Until then nearly every command
