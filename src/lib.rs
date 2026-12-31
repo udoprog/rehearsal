@@ -424,6 +424,11 @@ impl Config {
     /// was and loads a fresh page, as it does where there is no stage.
     /// `--fresh-pages` does so for every test.
     ///
+    /// The page's history is not cleared between tests, so going back too far
+    /// may land on an entry of an earlier test. A page whose history has grown
+    /// long is replaced by a fresh one, though a single test can still reach the
+    /// most entries the browser keeps.
+    ///
     /// The page is loaded through an address that stays the same from test to
     /// test and leads to the fixture under way, so **the page is not at
     /// [`Fixture::url`]**. [`TestDriver::visit`] takes an address on the fixture

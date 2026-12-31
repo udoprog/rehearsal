@@ -19,7 +19,7 @@ use tokio::time::{self, Duration};
 
 use crate::driver::{self, Driver, QUIT_TIMEOUT, STARTUP_TIMEOUT, with_cleanup};
 use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
-use crate::stage::Forward;
+use crate::stage::{Forward, HISTORY_LIMIT};
 use crate::timings::{Phase, phase};
 use crate::{Engine, Fixture, TestDriver};
 
@@ -294,9 +294,10 @@ impl Browser {
     /// Take the application of the last test down in the page it is in, while
     /// its server is still there, so that [`Browser::reset`] can show it again.
     ///
-    /// Where that cannot be done, or the application left something behind, the
-    /// page is let go of, and the next one is loaded from another address: one
-    /// that nothing is stored for.
+    /// Where that cannot be done, the application left something behind, or the
+    /// page's history has grown past [`HISTORY_LIMIT`], the page is let go of,
+    /// and the next one is loaded from another address: one that nothing is
+    /// stored for.
     async fn clear_stage(&mut self) {
         self.cleared = false;
 
@@ -304,16 +305,17 @@ impl Browser {
             return;
         }
 
-        let why = match phase(
-            Phase::StageDown,
-            crate::stage::down(&self.driver.inner, false),
-        )
-        .await
-        {
-            Ok(Some(left)) if left.is_empty() => {
-                self.cleared = true;
-                return;
-            }
+        let driver = &self.driver.inner;
+
+        let why = match phase(Phase::StageDown, crate::stage::down(driver, false)).await {
+            Ok(Some(left)) if left.is_empty() => match crate::stage::history(driver).await {
+                Ok(entries) if entries <= HISTORY_LIMIT => {
+                    self.cleared = true;
+                    return;
+                }
+                Ok(entries) => format!("the page has {entries} history entries"),
+                Err(error) => format!("{error:#}"),
+            },
             Ok(Some(left)) => format!("the last test left {}", left.join(", ")),
             Ok(None) => String::from("the last page has no stage"),
             Err(error) => format!("{error:#}"),
@@ -1494,6 +1496,114 @@ mod browser_tests {
             (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
             (Err(error), Err(cleanup)) => Err(super::driver::with_cleanup(error, Err(cleanup))),
         }
+    }
+
+    /// The history entries of every test add up in a page that is kept, and a
+    /// browser that holds no more of them stops counting: a test then sees
+    /// `history.length` stay the same as it opens a link.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_staged_page_with_a_long_history_is_not_kept() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::task::JoinHandle;
+
+        use crate::stage::HISTORY_LIMIT;
+
+        const STAGE: &str = "<p>staged</p><script>\
+            window.rehearsalStage = {\
+                down: async () => '[]',\
+                up: async path => history.replaceState(null, '', path),\
+            };\
+            </script>";
+
+        struct Staged {
+            port: u16,
+            server: JoinHandle<()>,
+        }
+
+        impl Fixture for Staged {
+            type Setup = ();
+
+            async fn start((): ()) -> Result<Self> {
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let port = listener.local_addr()?.port();
+
+                let server = tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        // A connection may be opened and nothing asked on it.
+                        tokio::spawn(async move {
+                            let Ok(1..) = stream.read(&mut [0; 8192]).await else {
+                                return;
+                            };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n{STAGE}",
+                                STAGE.len()
+                            );
+                            _ = stream.write_all(response.as_bytes()).await;
+                        });
+                    }
+                });
+
+                Ok(Self { port, server })
+            }
+
+            fn url(&self) -> String {
+                format!("http://127.0.0.1:{}/", self.port)
+            }
+
+            async fn quit(self) -> Result<()> {
+                self.server.abort();
+                Ok(())
+            }
+        }
+
+        /// Push entries until the page has `entries` of them.
+        async fn fill(driver: &TestDriver, entries: u64) -> Result<()> {
+            let script = format!(
+                "while (history.length < {entries}) history.pushState(null, '', location.href); \
+                 return history.length;"
+            );
+            let length = eval(driver, &script).await?;
+            ensure!(length == entries, "{length} entries, not {entries}");
+            Ok(())
+        }
+
+        let mut browser = open().await?;
+        browser.staged = true;
+
+        let result = async {
+            let mut fixture = Staged::start(()).await?;
+            let kept = browser.reset(&mut fixture).await?;
+            ensure!(!kept, "there was no page to keep");
+
+            fill(&browser.driver, HISTORY_LIMIT).await?;
+            browser.clear_stage().await;
+            let kept = browser.reset(&mut fixture).await?;
+            ensure!(kept, "a page with a short history was not kept");
+
+            fill(&browser.driver, HISTORY_LIMIT + 1).await?;
+            browser.clear_stage().await;
+            let kept = browser.reset(&mut fixture).await?;
+            ensure!(!kept, "a page with a long history was kept");
+
+            let lengths = eval(
+                &browser.driver,
+                "const before = history.length; \
+                 history.pushState(null, '', location.href); \
+                 return [before, history.length];",
+            )
+            .await?;
+            let before = lengths[0].as_u64().context("a length")?;
+            ensure!(before <= 2, "the fresh page has {before} history entries");
+            ensure!(lengths[1] == before + 1, "a push made {lengths}");
+
+            fixture.quit().await
+        }
+        .await;
+
+        close(browser, result).await
     }
 
     /// `Fixture::prepare` runs on the fresh tab before the first navigation,

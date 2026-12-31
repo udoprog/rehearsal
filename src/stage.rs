@@ -23,6 +23,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+/// The most history entries a page may have and still be kept for another test.
+///
+/// A page cannot shorten its history, so what every test pushes adds up. Firefox
+/// keeps 50 entries and then drops the oldest for each new one, so this leaves a
+/// test at least half of them.
+pub(crate) const HISTORY_LIMIT: u64 = 25;
+
 /// Binds `stage` to the page's half, or to nothing where there is none, and
 /// `done` to what answers the call. Firefox shows a WebDriver script the page's
 /// own properties only through `wrappedJSObject`.
@@ -94,6 +101,17 @@ pub(crate) async fn up(driver: &WebDriver, path: &str, push: bool) -> Result<boo
         "showing the application again failed: {error}"
     );
     Ok(true)
+}
+
+/// How many history entries the page has.
+pub(crate) async fn history(driver: &WebDriver) -> Result<u64> {
+    driver
+        .execute("return history.length;", Vec::new())
+        .await
+        .context("reading the length of the page's history")?
+        .json()
+        .as_u64()
+        .context("the length of the page's history is not a number")
 }
 
 /// The path, query and fragment of `url`.
