@@ -252,7 +252,7 @@ pub(crate) async fn noting<T>(look: impl Future<Output = T>) -> (T, Option<Durat
     let (output, asked) = ASKED
         .scope(Cell::new(None), async {
             let output = look.await;
-            (output, ASKED.with(Cell::get))
+            (output, ASKED.try_with(Cell::get).ok().flatten())
         })
         .await;
 
