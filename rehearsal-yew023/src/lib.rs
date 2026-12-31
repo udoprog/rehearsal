@@ -55,12 +55,9 @@
 //! [`Config::staged`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 //! [`rehearsal`]: https://docs.rs/rehearsal
 //! [Yew]: https://yew.rs
-//! [`Stage`]: https://docs.rs/rehearsal-yew023/latest/rehearsal_yew023/struct.Stage.html
 
 #![warn(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
-
-use std::cell::Cell;
 
 use wasm_bindgen::prelude::*;
 use yew::prelude::*;
@@ -77,13 +74,6 @@ extern "C" {
     fn is_up();
 }
 
-/// Whether the application is shown, and how many times it has been.
-#[derive(Clone, Copy, PartialEq)]
-enum Shown {
-    Up(u32),
-    Down,
-}
-
 /// Properties of a [`Stage`].
 #[derive(Properties, PartialEq)]
 pub struct StageProps {
@@ -96,44 +86,66 @@ pub struct StageProps {
 /// through.
 ///
 /// See the [crate documentation](crate) for what is reset.
-#[component(Stage)]
-pub fn stage(props: &StageProps) -> Html {
-    let shown = use_state_eq(|| Shown::Up(0));
+pub struct Stage {
+    /// Whether the application is shown.
+    up: bool,
+    /// How many times it has been shown again, which keys it so that nothing of
+    /// it is reused.
+    times: u32,
+    /// Whether the runner waits to hear that `up` has been rendered.
+    told: bool,
+}
 
-    // While rendering rather than in an effect, so that what the children start
+impl Component for Stage {
+    /// Whether the application is to be shown.
+    type Message = bool;
+    type Properties = StageProps;
+
+    // Installed here rather than once rendered, so that what the children start
     // is counted from the first.
-    {
-        let shown = shown.setter();
-
-        use_memo((), move |()| {
-            if !driven() {
-                return;
-            }
-
-            let times = Cell::new(0u32);
-
-            let show = Closure::<dyn Fn(bool)>::new(move |up| {
-                if up {
-                    times.set(times.get().wrapping_add(1));
-                    shown.set(Shown::Up(times.get()));
-                } else {
-                    shown.set(Shown::Down);
-                }
-            });
+    fn create(ctx: &Context<Self>) -> Self {
+        if driven() {
+            let link = ctx.link().clone();
+            let show = Closure::<dyn Fn(bool)>::new(move |up| link.send_message(up));
 
             // Kept for as long as the page is.
             install(show.into_js_value().unchecked_ref());
-        });
+        }
+
+        Self {
+            up: true,
+            times: 0,
+            told: false,
+        }
     }
 
-    use_effect_with(*shown, |shown| match shown {
-        Shown::Up(0) => {}
-        Shown::Up(_) => is_up(),
-        Shown::Down => is_down(),
-    });
+    fn update(&mut self, _: &Context<Self>, up: bool) -> bool {
+        if up {
+            self.times = self.times.wrapping_add(1);
+        }
 
-    match *shown {
-        Shown::Up(times) => html! { <key={times}>{props.children.clone()}</> },
-        Shown::Down => Html::default(),
+        self.up = up;
+        self.told = true;
+        true
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Html {
+        if !self.up {
+            return Html::default();
+        }
+
+        html! { <key={self.times}>{ctx.props().children.clone()}</> }
+    }
+
+    fn rendered(&mut self, _: &Context<Self>, _: bool) {
+        if !std::mem::take(&mut self.told) {
+            return;
+        }
+
+        if self.up {
+            is_up();
+        } else {
+            is_down();
+        }
     }
 }

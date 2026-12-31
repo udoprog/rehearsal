@@ -57,5 +57,5 @@ Keep such state in a component or a context under the [`Stage`].
 
 [`Config::staged`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 [`rehearsal`]: https://docs.rs/rehearsal
-[Yew]: https://yew.rs
 [`Stage`]: https://docs.rs/rehearsal-yew023/latest/rehearsal_yew023/struct.Stage.html
+[Yew]: https://yew.rs
