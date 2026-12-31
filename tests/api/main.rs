@@ -151,6 +151,15 @@ fn respond(path: &str) -> (&'static str, &'static str, &'static str, String) {
         );
     }
 
+    if name == frame::ABROAD.name {
+        return (
+            "200 OK",
+            "text/html; charset=utf-8",
+            frame::ABROAD_POLICY,
+            render(&frame::ABROAD),
+        );
+    }
+
     if name.is_empty() {
         let links = PAGES
             .iter()
@@ -501,6 +510,8 @@ mod suite {
             in_frame_at_opens_a_path_on_the_page_origin,
             in_frame_again_reopens_the_page_in_the_frame,
             in_frame_at_refuses_another_origin,
+            in_frame_at_waits_for_a_page_that_comes_back_from_another_origin,
+            in_frame_at_gives_up_on_a_page_that_stays_on_another_origin,
             leave_frame_opens_the_page_in_the_window,
             leave_frame_refuses_outside_a_frame,
             leave_frame_loads_a_page_that_moved_by_its_fragment,

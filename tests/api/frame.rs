@@ -35,6 +35,24 @@ if (window.self === window.top) {
 "##,
 };
 
+/// A page on an origin of its own, by [`ABROAD_POLICY`]. Asked for with
+/// `?back`, it goes to [`PAGE`] on the server's origin after a while, long
+/// enough for a wait to look at it several times.
+///
+/// The server by another name would be another origin too, but Chrome blocks a
+/// frame from going there, as a request into the local network.
+pub const ABROAD: Page = Page {
+    name: "abroad",
+    body: "",
+    script: r##"
+if (location.search === "?back") {
+    setTimeout(() => location.replace("/frame?back"), 300);
+}
+"##,
+};
+
+pub const ABROAD_POLICY: &str = "content-security-policy: sandbox allow-scripts\r\n";
+
 /// What the `layout` output's media query says, in the document the driver is in.
 async fn layout(driver: &TestDriver) -> Result<serde_json::Value> {
     eval(
@@ -202,6 +220,45 @@ pub async fn in_frame_at_refuses_another_origin(
         "the driver went into a frame anyway"
     );
     driver.find_one_by("body[data-page=frame]").await?;
+    Ok(())
+}
+
+pub async fn in_frame_at_waits_for_a_page_that_comes_back_from_another_origin(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.in_frame_at("/abroad?back", 390, 600).await?;
+    ensure_framed_at(driver, (390, 600), "/frame?back").await
+}
+
+pub async fn in_frame_at_gives_up_on_a_page_that_stays_on_another_origin(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let mut opened = Ok(());
+
+    // The wait for the frame ends with the one it is inside.
+    driver
+        .wait_until_within(Duration::from_secs(2), "the frame", async || {
+            opened = driver.in_frame_at("/abroad", 390, 600).await;
+            Ok(true)
+        })
+        .await?;
+
+    let Err(error) = opened else {
+        bail!("entered a frame on another origin");
+    };
+
+    let said = format!("{error:#}");
+    ensure!(said.contains("Timed out"), "it said {said:?}");
+    ensure!(
+        said.contains("it may be on another origin"),
+        "it said {said:?}"
+    );
     Ok(())
 }
 

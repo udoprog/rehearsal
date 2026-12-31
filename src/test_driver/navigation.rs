@@ -2,6 +2,7 @@
 //! to show, and going to a page again, in a second tab or window, or in a
 //! frame sized as a phone is.
 
+use std::cell::Cell;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -664,7 +665,13 @@ impl TestDriver {
     ///
     /// The host is asked rather than the frame, whose own scripts are cut off
     /// as it navigates.
+    ///
+    /// Firefox may refuse to read a frame for a moment while it goes from one
+    /// document to the next, as it does one on another origin, so a frame that
+    /// is refused has not loaded yet.
     async fn enter_loaded_frame(&self, replaced: serde_json::Value) -> Result<()> {
+        let refused = Cell::new(false);
+
         let loaded = self
             .wait_until_within(self.load_timeout(), "the frame to load", async || {
                 let loaded = self
@@ -672,21 +679,34 @@ impl TestDriver {
                     .execute(
                         "const [mark, replaced] = arguments; \
                          const view = document.querySelector(`iframe[${mark}]`).contentWindow; \
-                         return view.location.href !== 'about:blank' \
-                             && view.document.readyState === 'complete' \
-                             && String(view.performance.timeOrigin) !== replaced;",
+                         try { \
+                             return view.location.href !== 'about:blank' \
+                                 && view.document.readyState === 'complete' \
+                                 && String(view.performance.timeOrigin) !== replaced; \
+                         } catch (error) { \
+                             if (error.name !== 'SecurityError') { throw error; } \
+                             return 'refused'; \
+                         }",
                         vec![serde_json::json!(FRAME_MARK), replaced.clone()],
                     )
                     .await?;
-                Ok(loaded.json().as_bool() == Some(true))
+                let loaded = loaded.json();
+                refused.set(loaded.as_str() == Some("refused"));
+                Ok(loaded.as_bool() == Some(true))
             })
             .await;
 
         let entered = self.enter_marked_frame().await;
 
         if let Err(error) = loaded {
+            let refused = if refused.get() {
+                "; the page in the frame could not be read, so it may be on another origin"
+            } else {
+                ""
+            };
+
             bail!(
-                "loading the page in the frame: {error}{}",
+                "loading the page in the frame: {error}{refused}{}",
                 self.what_the_page_says().await.unwrap_or_default()
             );
         }
