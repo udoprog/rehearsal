@@ -547,6 +547,27 @@ pub async fn set_window_size_resizes_the_window(
     Ok(())
 }
 
+/// **A window is made as narrow as the browser makes one**, however little is
+/// asked for.
+pub async fn a_window_is_as_narrow_as_the_browser_makes_one(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.webdriver().set_window_rect(0, 0, 320, 700).await?;
+    let narrowest = eval(driver, "return window.outerWidth").await?;
+
+    driver.set_window_size(900, 700).await?;
+    driver.set_window_size(320, 700).await?;
+    let width = eval(driver, "return window.outerWidth").await?;
+    ensure!(
+        width == narrowest,
+        "the window is {width} wide, and the browser makes one of {narrowest}"
+    );
+    Ok(())
+}
+
 pub async fn what_the_page_says_describes_the_page(
     driver: &mut TestDriver,
     pages: &mut Pages,

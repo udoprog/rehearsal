@@ -40,6 +40,9 @@ impl TestDriver {
 
     /// Resize the browser window. After [`Self::in_frame`] the page keeps the
     /// size it was given there.
+    ///
+    /// A window is only as narrow as the browser makes one, which is 500 px in
+    /// Firefox. [`Self::in_frame`] shows a page in less.
     pub async fn set_window_size(&self, width: u32, height: u32) -> Result<()> {
         tracing::trace!(width, height, "Sizing the window");
 
@@ -51,7 +54,10 @@ impl TestDriver {
             self.unsize_page().await?;
         }
 
-        self.inner.set_window_rect(0, 0, width, height).await?;
+        let narrowest = crate::harness::engine().narrowest();
+        self.inner
+            .set_window_rect(0, 0, width.max(narrowest), height)
+            .await?;
 
         if let Some((width, height)) = sized {
             self.size_page(width, height).await?;

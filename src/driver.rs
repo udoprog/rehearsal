@@ -374,6 +374,15 @@ impl Engine {
         }
     }
 
+    /// The narrowest a window can be asked to be. Firefox makes none narrower
+    /// than this, and asked for one its driver waits half a second for it.
+    pub(crate) fn narrowest(self) -> u32 {
+        match self {
+            Engine::Firefox => 500,
+            Engine::Chrome => 0,
+        }
+    }
+
     fn with_preferences(
         self,
         headed: bool,

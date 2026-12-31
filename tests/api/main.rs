@@ -500,6 +500,7 @@ mod suite {
             wait_window_waits_for_a_visible_window,
             in_new_tab_and_window_wait_for_the_window,
             set_window_size_resizes_the_window,
+            a_window_is_as_narrow_as_the_browser_makes_one,
             what_the_page_says_describes_the_page,
             local_clock_reads_the_browser_clock,
         },
