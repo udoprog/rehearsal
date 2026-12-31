@@ -247,27 +247,29 @@ function sheets() {
   const adopted = () => [...document.adoptedStyleSheets ?? []].flatMap(read);
   const had = adopted();
   const elements = [...document.querySelectorAll("link, style")];
+  // A `<link>` that is disabled has no sheet, nor has one enabled since until the
+  // browser has loaded it.
+  const say = element => read(element.sheet) ?? [element.disabled, element.isConnected];
 
   for (const element of elements) {
     // One still loading is read once it is there, and again where the page has
     // a handler that changes it then. Later loads are a test's doing.
     const look = () => {
       if (were.has(element) && document.readyState === "complete") return;
-      const said = read(element.sheet);
-      if (said) were.set(element, said);
+      if (element.sheet || element.disabled) were.set(element, say(element));
     };
     element.addEventListener("load", look);
     look();
   }
 
-  const differ = (now, was) => now?.length !== was.length || was.some((of, n) => of !== now[n]);
+  const differ = (now, was) => now.length !== was.length || was.some((of, n) => of !== now[n]);
   const styles = elements.filter(({ localName }) => localName === "style");
   const called = element => element.getAttribute("href")
     ?? (element.id ? `<style#${element.id}>` : `<style> ${styles.indexOf(element) + 1}`);
 
   return {
     changed() {
-      const left = [...were].filter(([element, was]) => differ(read(element.sheet), was)).map(([element]) => called(element));
+      const left = [...were].filter(([element, was]) => differ(say(element), was)).map(([element]) => called(element));
       if (differ(adopted(), had)) left.push("document.adoptedStyleSheets");
       return left.map(what => `a stylesheet changed: ${what}`);
     },

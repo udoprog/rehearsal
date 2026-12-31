@@ -79,6 +79,9 @@ property that was there and has another value, or another selector for the same
 rule. Nor is anything in a sheet that another one imports, and of a sheet from
 another origin only its own `disabled` and `mediaText` are seen.
 
+A `<link>` the page has enabled counts as changed even where it is disabled and
+enabled again, as the browser loads a new sheet for it.
+
 **State in a `static` or a `thread_local!` is neither reset nor noticed**, and
 a timer that was to change it may have been cancelled. Keep such state in a
 component or a context under the [`Stage`].

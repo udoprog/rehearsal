@@ -71,7 +71,8 @@ impl Fixture for App {
 ///
 /// The page at `/late` has two stylesheets more, one of them from another origin.
 /// They are held back until the application has asked for the server's name, of
-/// which `asked` keeps count, so they are there only after the stage is.
+/// which `asked` keeps count, so they are there only after the stage is. The one at
+/// `/disabled` has two that are disabled, the second of which is never answered.
 async fn serve(
     mut stream: TcpStream,
     dist: Arc<Path>,
@@ -107,6 +108,15 @@ async fn serve(
                  document.documentElement.dataset.staged = 'rehearsalStage' in window\"> \
              <link rel=stylesheet media=print href=http://localhost:{port}/late.css?{before}> \
              </head>"
+        );
+        ("text/html", page.replace("</head>", &links).into_bytes())
+    } else if path == "/disabled" {
+        let page = tokio::fs::read_to_string(dist.join("index.html")).await?;
+        let links = format!(
+            "<link rel=stylesheet disabled href=/late.css?0> \
+             <link rel=stylesheet disabled href=/late.css?{}> \
+             </head>",
+            u32::MAX
         );
         ("text/html", page.replace("</head>", &links).into_bytes())
     } else {
@@ -657,6 +667,56 @@ mod left_behind {
         Ok(())
     }
 
+    /// A `<link>` the page came with disabled has no sheet until it is enabled.
+    pub async fn disabled_stylesheets(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        const FIRST: &str = "a stylesheet changed: /late.css?0";
+        const UNANSWERED: &str = "a stylesheet changed: /late.css?4294967295";
+
+        fixture.is_fresh(driver, "/start").await?;
+        let page = format!("{}/disabled", fixture.url);
+        driver.route(&page).await?;
+
+        for (script, left) in [
+            ("done();", None),
+            ("first.onload = done; first.disabled = false;", Some(FIRST)),
+            (
+                "first.onload = () => { first.disabled = true; done(); }; \
+                 first.disabled = false;",
+                None,
+            ),
+            ("second.disabled = false; done();", Some(UNANSWERED)),
+            ("first.remove(); done();", Some(FIRST)),
+        ] {
+            driver.reload().await?;
+            driver.wait_text(testid("server"), &fixture.name).await?;
+            let before = loaded(driver).await?;
+            in_page(
+                driver,
+                &format!(
+                    "const [first, second] = document.querySelectorAll('link[disabled]'); \
+                     const done = () => {{ document.documentElement.dataset.done = ''; }}; \
+                     {script}"
+                ),
+            )
+            .await?;
+            driver
+                .wait_until("the script to be done", async || {
+                    Ok(driver.count("html[data-done]").await? == 1)
+                })
+                .await?;
+            let said = take_down(driver, true).await?;
+            ensure!(said.iter().eq(left.iter()), "{script} left {said:?}");
+
+            if left.is_some() {
+                driver.go(&page).await?;
+                driver.wait_text(testid("server"), &fixture.name).await?;
+                ensure!(loaded(driver).await? != before, "{script} is still there");
+            }
+        }
+
+        Ok(())
+    }
+
     /// Neither what was put back nor what an application sets as it goes.
     pub async fn nothing(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
         fixture.is_fresh(driver, "/start").await?;
@@ -896,7 +956,7 @@ mod on_a_phone {
 rehearsal::harness! {
     App;
     in_place::{one, two, three},
-    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, stored, a_hold, a_replaced_function, replaced_functions, changed_stylesheets, stylesheets_as_they_were, late_stylesheets, nothing, a_mark, helpers, a_size, a_closed_tab},
+    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, stored, a_hold, a_replaced_function, replaced_functions, changed_stylesheets, stylesheets_as_they_were, late_stylesheets, disabled_stylesheets, nothing, a_mark, helpers, a_size, a_closed_tab},
     going::{in_place, as_a_link_does, afresh_where_something_is_left},
     on_a_phone::{in_place, at_another_address},
 }
