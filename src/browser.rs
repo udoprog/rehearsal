@@ -22,7 +22,7 @@ use crate::direct::{self, Direct};
 use crate::driver::{self, Driver, QUIT_TIMEOUT, STARTUP_TIMEOUT, with_cleanup};
 use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
 use crate::page_log::{Entry, PageLog};
-use crate::stage::{Forward, HISTORY_LIMIT};
+use crate::stage::{Forward, HISTORY_LIMIT, Shown, Stuck};
 use crate::test_driver::viewport::{self, Viewport};
 use crate::timings::{Phase, phase};
 use crate::waking;
@@ -98,6 +98,9 @@ pub(crate) struct Browser {
     /// Whether the page the last test left is ready to show the application
     /// again, for the next [`Browser::reset`].
     cleared: bool,
+    /// Whether the last page holds up every command, so that only another
+    /// browser takes the next test; see [`Stuck`].
+    stuck: bool,
     /// What went wrong between tests without failing one, for [`run_one`] to
     /// hand on.
     warnings: Vec<anyhow::Error>,
@@ -123,6 +126,13 @@ impl Browser {
             Some(budget) => Some(phase(Phase::BrowserSlot, budget.acquire()).await?),
             None => None,
         };
+        let mut browser = Self::launch(staged).await?;
+        browser.slot = slot;
+        Ok(browser)
+    }
+
+    /// [`Browser::open_as`], in a slot the caller has.
+    async fn launch(staged: bool) -> Result<Self> {
         let engine = crate::harness::engine();
         let binary = crate::harness::driver(engine)?;
         let deadline = time::Instant::now() + STARTUP_TIMEOUT;
@@ -144,7 +154,6 @@ impl Browser {
             Self::connect(webdriver, caps, deadline),
         )
         .await?;
-        browser.slot = slot;
         browser.staged = staged;
         Ok(browser)
     }
@@ -251,6 +260,7 @@ impl Browser {
             tab: None,
             staged: false,
             cleared: false,
+            stuck: false,
             warnings: Vec::new(),
             driver: TestDriver {
                 inner: driver,
@@ -484,8 +494,26 @@ impl Browser {
         Ok(())
     }
 
+    /// End this browser, whose page holds up every command, and open another in
+    /// its place.
+    async fn replace(&mut self) -> Result<()> {
+        self.webdriver.terminate().await?;
+        let slot = self.slot.take();
+        let mut fresh = Self::launch(self.staged).await?;
+        fresh.slot = slot;
+        fresh.warnings = std::mem::take(&mut self.warnings);
+        fresh.warnings.push(anyhow!(
+            "the page the last test left does not answer, so its browser was replaced"
+        ));
+        // The run says what this waits for where the test overruns.
+        fresh.driver.waiting = self.driver.waiting.clone();
+        *self = fresh;
+        Ok(())
+    }
+
     /// Ready the page the last test left for [`Fixture::recycle`]. Returns
-    /// `false` where the test closed its tab, so there is no page to recycle.
+    /// `false`, having said why, where there is no page to recycle: the test
+    /// closed its tab, or the page does not answer.
     /// The page has its ordinary size again by then.
     ///
     /// The last test's state is cleared here rather than after the hook, which
@@ -493,24 +521,35 @@ impl Browser {
     async fn keep_page(&mut self) -> Result<bool> {
         self.clear_state();
 
-        let kept = async {
+        let kept = time::timeout(KEEP_TIMEOUT, async {
             let kept = self.clear_session().await?;
             self.driver.unsize_page().await?;
             self.driver.inner.execute(waking::STOP, Vec::new()).await?;
-            Ok(kept)
-        }
+            anyhow::Ok(kept)
+        })
         .await;
 
-        match kept {
-            Err(error) => {
+        let kept = match kept {
+            Err(_) => {
+                self.stuck = true;
+                self.loads_afresh(&[Stuck.to_string()]);
+                return Ok(false);
+            }
+            Ok(Err(error)) => {
                 self.abandon_windows(error).await?;
-                Ok(false)
+                false
             }
-            Ok(kept) => {
+            Ok(Ok(kept)) => {
                 self.forget_log();
-                Ok(self.tab.as_ref() == Some(&kept))
+                self.tab.as_ref() == Some(&kept)
             }
+        };
+
+        if !kept {
+            self.loads_afresh(&["a closed tab"]);
         }
+
+        Ok(kept)
     }
 
     /// Put the browser on a fresh tab, and close every other window.
@@ -557,15 +596,26 @@ impl Browser {
                     return;
                 }
                 Ok(entries) => vec![format!("a page with {entries} history entries")],
-                Err(error) => vec![format!("{error:#}")],
+                Err(error) => vec![self.not_answered(&error)],
             },
             Ok(Some(left)) => left,
             Ok(None) => vec![String::from("a page without a stage")],
-            Err(error) => vec![format!("{error:#}")],
+            Err(error) => vec![self.not_answered(&error)],
         };
 
         self.loads_afresh(&left);
         self.driver.forward = None;
+    }
+
+    /// Why the page is not kept where `error` came of a command to it, noting
+    /// whether it is [`Stuck`].
+    fn not_answered(&mut self, error: &anyhow::Error) -> String {
+        if !error.is::<Stuck>() {
+            return format!("{error:#}");
+        }
+
+        self.stuck = true;
+        Stuck.to_string()
     }
 
     /// Say why the page of the last test is not kept, where the suite is staged.
@@ -601,7 +651,16 @@ impl Browser {
             Phase::CacheClear,
             crate::stage::forget(&self.driver.inner, self.webdriver.engine(), forward),
         )
-        .await?;
+        .await;
+
+        let forgotten = match forgotten {
+            Err(error) if error.is::<Stuck>() => {
+                let why = self.not_answered(&error);
+                self.loads_afresh(&[why]);
+                return Ok(false);
+            }
+            forgotten => forgotten?,
+        };
 
         if !forgotten {
             self.loads_afresh(&["a cache the browser does not clear"]);
@@ -620,13 +679,25 @@ impl Browser {
             Phase::StageUp,
             crate::stage::up(&self.driver.inner, crate::stage::path(&at), false),
         )
-        .await?;
+        .await;
 
-        // Preparing the browser may have taken it to another page, which is
-        // the suite's own choice and nothing to say of.
         match shown {
-            true => crate::stage::pages().keep(),
-            false => phase(Phase::Goto, self.driver.inner.goto(at.as_str())).await?,
+            Ok(Shown::Yes) => crate::stage::pages().keep(),
+            // Preparing the browser may have taken it to another page, which is
+            // the suite's own choice and nothing to say of.
+            Ok(Shown::NoStage) => {
+                phase(Phase::Goto, self.driver.inner.goto(at.as_str())).await?;
+            }
+            Ok(Shown::Late) => {
+                self.loads_afresh(&["a page that did not show the application again in time"]);
+                return Ok(false);
+            }
+            Err(error) if error.is::<Stuck>() => {
+                let why = self.not_answered(&error);
+                self.loads_afresh(&[why]);
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
 
         Ok(true)
@@ -649,6 +720,10 @@ impl Browser {
             && self.reuse_stage(fixture, url).await?
         {
             return Ok(true);
+        }
+
+        if self.stuck {
+            self.replace().await?;
         }
 
         self.driver.forward = match &url {
@@ -793,6 +868,10 @@ const DIALOG_LIMIT: usize = 20;
 
 /// How long leaving the window of such a page may take.
 const ABANDON_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long readying the page of the last test for the next may take. A page in
+/// a script that does not end holds up the first command to it.
+const KEEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the next dialog of a page that opens them by itself is looked for,
 /// once a command to it has failed.
@@ -1003,9 +1082,8 @@ pub(crate) async fn run_one<F: Fixture>(
                 recycled_fixture = Some(prev);
             }
             Ok((kept, false)) => {
-                match kept {
-                    true => browser.clear_stage().await,
-                    false => browser.loads_afresh(&["a closed tab"]),
+                if kept {
+                    browser.clear_stage().await;
                 }
 
                 if let Err(error) = phase(Phase::FixtureQuit, prev.quit()).await {
@@ -3093,6 +3171,88 @@ mod browser_tests {
         .await;
 
         close(browser, result).await
+    }
+
+    /// Have the page of one test do `script` as its last, and ready the browser
+    /// for the next, which has to get a page of its own. Answers how long that
+    /// took, and with what warnings.
+    async fn follow_stuck(script: &str) -> Result<(std::time::Duration, Vec<String>)> {
+        let mut browser = open_staged().await?;
+        let mut said = Vec::new();
+        let mut took = std::time::Duration::ZERO;
+
+        let result = async {
+            let mut one = Named::start("one", "").await?;
+            let mut two = Named::start("two", "").await?;
+            browser.reset(&mut one).await?;
+            in_page(&browser.driver, script).await?;
+            // A page in a loop cannot be asked whether it is.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+            let began = std::time::Instant::now();
+
+            if browser.keep_page().await? {
+                browser.clear_stage().await;
+            }
+
+            one.quit().await?;
+            ensure!(!browser.reset(&mut two).await?, "the page was kept");
+            took = began.elapsed();
+            said.extend(browser.warnings.iter().map(|said| format!("{said:#}")));
+
+            let from = page_from(&browser.driver).await?;
+            ensure!(from == "two", "the page came from {from}");
+            ensure!(data_from(&browser.driver, false).await? == "two");
+
+            // The page after it is kept as ever.
+            ensure!(browser.keep_page().await?, "the next page is not kept");
+            browser.clear_stage().await;
+            ensure!(browser.reset(&mut two).await?, "nor shown again");
+            two.quit().await
+        }
+        .await;
+
+        close(browser, result).await?;
+        Ok((took, said))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_never_done_taking_down_is_not_waited_for() -> Result<()> {
+        let script = "rehearsalStage.down = () => new Promise(() => {});";
+        let (took, said) = follow_stuck(script).await?;
+        ensure!(took.as_secs() < 10, "it took {took:?}");
+        ensure!(said.is_empty(), "{said:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_never_done_showing_is_not_waited_for() -> Result<()> {
+        let script = "rehearsalStage.up = () => new Promise(() => {});";
+        let (took, said) = follow_stuck(script).await?;
+        ensure!(took.as_secs() < 10, "it took {took:?}");
+        ensure!(said.is_empty(), "{said:?}");
+        Ok(())
+    }
+
+    /// It holds up every command, to other tabs too, so the browser goes.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_that_loops_when_taken_down_is_left_with_its_browser() -> Result<()> {
+        let (took, said) = follow_stuck("rehearsalStage.down = () => { for (;;) {} };").await?;
+        ensure!(took.as_secs() < 20, "it took {took:?}");
+        ensure!(said.len() == 1 && said[0].contains("replaced"), "{said:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_that_loops_already_is_left_with_its_browser() -> Result<()> {
+        let (took, said) = follow_stuck("setTimeout(() => { for (;;) {} }, 100);").await?;
+        ensure!(took.as_secs() < 20, "it took {took:?}");
+        ensure!(said.len() == 1 && said[0].contains("replaced"), "{said:?}");
+        Ok(())
     }
 
     /// Nobody can tell what waits for a request that is never made.

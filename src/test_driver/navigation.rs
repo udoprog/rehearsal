@@ -249,7 +249,8 @@ impl TestDriver {
 
         match crate::stage::down(&self.inner, true).await? {
             Some(left) if left.is_empty() => {
-                crate::stage::up(&self.inner, crate::stage::path(&to), true).await
+                let shown = crate::stage::up(&self.inner, crate::stage::path(&to), true).await?;
+                Ok(shown == crate::stage::Shown::Yes)
             }
             Some(left) => {
                 tracing::debug!("Loading {url}: the page has {}", left.join(", "));

@@ -130,6 +130,8 @@ impl App {
         ensure!(driver.webdriver().title().await? == "Counter");
         let ran = ran(driver).await?;
         ensure!(ran.is_empty(), "still running: {ran:?}");
+        let databases = databases(driver).await?;
+        ensure!(databases.is_empty(), "it has {databases:?}");
         let size = size(driver).await?;
         ensure!(size.0 == 1600, "it starts at {size:?}");
         Ok(())
@@ -191,17 +193,32 @@ async fn ran(driver: &TestDriver) -> Result<Vec<String>> {
 }
 
 /// Take the application down, and answer with what the stage says is left.
-async fn take_down(driver: &TestDriver) -> Result<Vec<String>> {
+///
+/// What the browser stores for the page is cleared unless `keep`.
+async fn take_down(driver: &TestDriver, keep: bool) -> Result<Vec<String>> {
     let left = driver
         .webdriver()
         .execute_async(
             "const done = arguments[arguments.length - 1]; \
-             (window.wrappedJSObject ?? window).rehearsalStage.down(true) \
+             (window.wrappedJSObject ?? window).rehearsalStage.down(arguments[0]) \
                  .then(left => done(JSON.parse(left)));",
-            Vec::new(),
+            vec![keep.into()],
         )
         .await?;
     Ok(left.convert()?)
+}
+
+/// The names of the databases the browser has for the page.
+async fn databases(driver: &TestDriver) -> Result<Vec<String>> {
+    let names = driver
+        .webdriver()
+        .execute_async(
+            "const done = arguments[0]; \
+             indexedDB.databases().then(all => done(all.map(({ name }) => name).sort()));",
+            Vec::new(),
+        )
+        .await?;
+    Ok(names.convert()?)
 }
 
 /// The size of the page.
@@ -318,7 +335,7 @@ mod left_behind {
              setTimeout(() => { document.body.dataset.late = ''; }, 450);",
         )
         .await?;
-        let said = take_down(driver).await?;
+        let said = take_down(driver, true).await?;
         ensure!(said.is_empty(), "it left {said:?}");
         ensure!(
             driver.count("body[data-turned]").await? == 1,
@@ -340,7 +357,7 @@ mod left_behind {
             driver.reload().await?;
             driver.wait_text(testid("server"), &fixture.name).await?;
             in_page(driver, script).await?;
-            let said = take_down(driver).await?;
+            let said = take_down(driver, true).await?;
             ensure!(said.is_empty(), "{script} left {said:?}");
         }
 
@@ -391,13 +408,68 @@ mod left_behind {
             ),
         ] {
             in_page(driver, script).await?;
-            let said = take_down(driver).await?;
+            let said = take_down(driver, true).await?;
             ensure!(said == [left], "{script} left {said:?}");
             driver.reload().await?;
             driver.wait_text(testid("server"), &fixture.name).await?;
         }
 
         Ok(())
+    }
+
+    /// They are deleted together, and a browser that does not say it has done so
+    /// is not waited for.
+    pub async fn stored(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        const OPEN: &str = "\
+            for (const name of ['one', 'two']) { \
+                indexedDB.open(name).onsuccess = ({ target }) => target.result.close(); \
+            }";
+        const HOLD: &str = "indexedDB.open('one'); indexedDB.open('two');";
+        // Out of the stage's sight, and gone with the page.
+        const NEVER: &str = "IDBFactory.prototype.deleteDatabase = () => ({});";
+
+        fixture.is_fresh(driver, "/start").await?;
+
+        for (script, never, left) in [
+            (OPEN, "", ""),
+            (OPEN, NEVER, ", which the browser did not delete"),
+            (HOLD, "", ""),
+        ] {
+            in_page(driver, script).await?;
+            driver
+                .wait_until("the databases", async || {
+                    Ok(databases(driver).await? == ["one", "two"])
+                })
+                .await?;
+            in_page(driver, never).await?;
+
+            let left = match (script, never) {
+                (OPEN, "") => Vec::new(),
+                _ => vec![
+                    format!("the database one{left}"),
+                    format!("the database two{left}"),
+                ],
+            };
+            let started = Instant::now();
+            let mut said = take_down(driver, false).await?;
+            let took = started.elapsed();
+            said.sort();
+            ensure!(said == left, "{script} {never} left {said:?}");
+
+            // One after the other they would take a second.
+            let most = if never.is_empty() { 450 } else { 950 };
+            ensure!(
+                took < Duration::from_millis(most),
+                "{script} {never} took {took:?}"
+            );
+
+            driver.reload().await?;
+            driver.wait_text(testid("server"), &fixture.name).await?;
+        }
+
+        // For the next test to find gone.
+        in_page(driver, OPEN).await?;
+        in_page(driver, NEVER).await
     }
 
     pub async fn a_hold(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
@@ -438,7 +510,7 @@ mod left_behind {
         ] {
             let before = loaded(driver).await?;
             in_page(driver, script).await?;
-            let said = take_down(driver).await?;
+            let said = take_down(driver, true).await?;
             ensure!(said == [left], "{script} left {said:?}");
 
             driver.go(&format!("{}/start", fixture.url)).await?;
@@ -463,7 +535,7 @@ mod left_behind {
              document.cookie = 'a=b';",
         )
         .await?;
-        let said = take_down(driver).await?;
+        let said = take_down(driver, true).await?;
         ensure!(said.is_empty(), "it left {said:?}");
         Ok(())
     }
@@ -688,7 +760,7 @@ mod on_a_phone {
 rehearsal::harness! {
     App;
     in_place::{one, two, three},
-    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, a_hold, a_replaced_function, replaced_functions, nothing, a_mark, helpers, a_size, a_closed_tab},
+    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, stored, a_hold, a_replaced_function, replaced_functions, nothing, a_mark, helpers, a_size, a_closed_tab},
     going::{in_place, as_a_link_does, afresh_where_something_is_left},
     on_a_phone::{in_place, at_another_address},
 }

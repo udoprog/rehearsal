@@ -5,6 +5,18 @@
 /// is down, in milliseconds.
 const DRAIN = 500;
 
+/// The longest the browser may take to delete a database, in milliseconds. One it
+/// deletes at all is gone within a few, but Firefox has been seen to answer
+/// neither that it is nor that something keeps it.
+const DELETE = 500;
+
+/// The longest everything else that is waited for to clear the page may take
+/// together, in milliseconds, with `DRAIN` in it.
+const CLEAR = 1000;
+
+/// What is answered in place of what took too long.
+const LATE = Symbol("late");
+
 /// Set by the build tools' loaders, by chromedriver, and for a frame's index.
 const NOT_OURS = /^(\d+|wasmBindings|\$?cdc_.*|se_exportedFunctionSymbol|ret_nodes)$/;
 
@@ -43,10 +55,12 @@ export function install(show) {
     // Take the application down, and say as JSON what it left behind. What the
     // browser stores for the page is cleared unless `keep`.
     async down(keep) {
-      await new Promise(done => { downed = done; show(false); });
+      const late = new Promise(done => wait(done, CLEAR, LATE));
+      const gone = new Promise(done => { downed = done; show(false); });
+      if (await Promise.race([gone, late]) === LATE) return JSON.stringify(["an application that did not go away"]);
       await drain();
       const left = [...started.left(), ...page.changed()];
-      if (left.length === 0 && !keep) left.push(...await forget());
+      if (left.length === 0 && !keep) left.push(...await forget(wait, late));
       return JSON.stringify(left);
     },
     // Show it afresh at `path`, in a history entry of its own where `push`.
@@ -292,21 +306,30 @@ function remember() {
 }
 
 /// Clear what the browser stores for this origin, and say what would not go.
-async function forget() {
+/// `wait` is the page's own `setTimeout`, and `late` settles with `LATE` once
+/// anything but a database has taken too long.
+async function forget(wait, late) {
   localStorage.clear();
   sessionStorage.clear();
-  const left = [];
 
-  for (const { name } of await window.indexedDB?.databases?.() ?? []) {
-    const gone = await new Promise(done => {
-      const deleting = indexedDB.deleteDatabase(name);
-      deleting.onsuccess = () => done(true);
-      deleting.onerror = deleting.onblocked = () => done(false);
-    });
-    if (!gone) left.push(`the database ${name}`);
-  }
+  const databases = await Promise.race([window.indexedDB?.databases?.(), late]) ?? [];
+  if (databases === LATE) return ["databases the browser did not name"];
 
-  if (window.caches) for (const name of await caches.keys()) await caches.delete(name);
-  if ((await navigator.serviceWorker?.getRegistrations?.() ?? []).length > 0) left.push("a service worker");
-  return left;
+  const left = await Promise.all([
+    Promise.race([forgetCaches(), late.then(() => ["caches the browser did not answer for"])]),
+    ...databases.map(({ name }) => forgetDatabase(name, wait)),
+  ]);
+  return left.flat();
 }
+
+async function forgetCaches() {
+  if (window.caches) for (const name of await caches.keys()) await caches.delete(name);
+  return (await navigator.serviceWorker?.getRegistrations?.() ?? []).length > 0 ? ["a service worker"] : [];
+}
+
+const forgetDatabase = (name, wait) => new Promise(done => {
+  wait(done, DELETE, [`the database ${name}, which the browser did not delete`]);
+  const deleting = indexedDB.deleteDatabase(name);
+  deleting.onsuccess = () => done([]);
+  deleting.onerror = deleting.onblocked = () => done([`the database ${name}`]);
+});

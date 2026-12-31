@@ -43,6 +43,8 @@
 //! state, contexts and whatever they clean up after themselves go with it.
 //! Local and session storage, IndexedDB and caches are cleared, and the
 //! address, the title and the attributes of `<html>` and `<body>` are set back.
+//! A database that the browser has not deleted within half a second counts as left
+//! behind.
 //!
 //! Timeouts, intervals, animation frames and idle callbacks the application
 //! left running are cancelled. One that may yet clear something away is

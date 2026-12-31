@@ -14,6 +14,12 @@
 //! The page outlives the server it came from, so it is loaded through a
 //! [`Forward`]: one address that leads to the server of the test under way.
 //!
+//! A page may answer neither: its application or the browser may never be done, or
+//! it has a script that does not end. Drivers take no other command meanwhile, and
+//! chromedriver none over WebDriver BiDi either. So a call has the page answer
+//! within [`ANSWER`] whatever comes of it, and a page that does not do even that
+//! is [`Stuck`], which only another browser gets past.
+//!
 //! What a browser keeps of a server's answers goes by the address, so it is made
 //! to [`forget`] them before another server is behind it.
 
@@ -26,10 +32,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use thirtyfour::WebDriver;
+use thirtyfour::error::WebDriverResult;
+use thirtyfour::session::scriptret::ScriptRet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::{self, Duration};
 
 use crate::Engine;
 
@@ -39,6 +48,51 @@ use crate::Engine;
 /// keeps 50 entries and then drops the oldest for each new one, so this leaves a
 /// test at least half of them.
 pub(crate) const HISTORY_LIMIT: u64 = 25;
+
+/// How long the page may take to take the application down or to show it. A
+/// stage gives up on what the browser does not answer well before.
+const ANSWER: Duration = Duration::from_secs(5);
+
+/// How much longer the page has to say that it took too long.
+const LATE: Duration = Duration::from_secs(2);
+
+/// The page does not answer, and holds up every other command to the browser.
+#[derive(Debug)]
+pub(crate) struct Stuck;
+
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a page that does not answer")
+    }
+}
+
+impl std::error::Error for Stuck {}
+
+/// What the page answered to `command`, or [`Stuck`].
+async fn answer(
+    command: impl Future<Output = WebDriverResult<ScriptRet>>,
+) -> Result<serde_json::Value> {
+    let answer = time::timeout(ANSWER + LATE, command)
+        .await
+        .map_err(|_| Stuck)??;
+    Ok(answer.json().clone())
+}
+
+/// Run a `script!`. It answers `true` once it has taken [`ANSWER`], by a timer
+/// that the page cannot have replaced or cancelled.
+async fn call(
+    driver: &WebDriver,
+    script: &str,
+    args: Vec<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let late = format!(
+        "const late = AbortSignal.timeout({}); \
+         late.onabort = () => arguments[arguments.length - 1](true); ",
+        ANSWER.as_millis()
+    );
+
+    answer(driver.execute_async(late + script, args)).await
+}
 
 /// Binds `stage` to the page's half, or to nothing where there is none, and
 /// `done` to what answers the call. Firefox shows a WebDriver script the page's
@@ -87,15 +141,20 @@ pub(crate) async fn down(driver: &WebDriver, keep: bool) -> Result<Option<Vec<St
                      left => done(left), \
                      error => done(JSON.stringify([`an error: ${error}`])));"
     );
-    let answer = driver
-        .execute_async(
-            format!("{}{script}", crate::waking::STOP),
-            vec![serde_json::json!(keep)],
-        )
+    let script = format!("{}{script}", crate::waking::STOP);
+    let answer = call(driver, &script, vec![serde_json::json!(keep)])
         .await
         .context("taking the application down")?;
 
-    let Some(left) = answer.json().as_str() else {
+    if answer == true {
+        let late = format!(
+            "a page still taking the application down after {} s",
+            ANSWER.as_secs()
+        );
+        return Ok(Some(vec![late]));
+    }
+
+    let Some(left) = answer.as_str() else {
         return Ok(None);
     };
 
@@ -104,29 +163,40 @@ pub(crate) async fn down(driver: &WebDriver, keep: bool) -> Result<Option<Vec<St
     ))
 }
 
-/// Show the application afresh at `path`. Answers `false` where the page has no
-/// stage.
-pub(crate) async fn up(driver: &WebDriver, path: &str, push: bool) -> Result<bool> {
-    let answer = driver
-        .execute_async(
-            script!(
-                "stage.up(arguments[0], arguments[1]).then( \
-                     () => done(''), error => done(String(error)));"
-            ),
-            vec![serde_json::json!(path), serde_json::json!(push)],
-        )
+/// What became of showing the application again.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    Yes,
+    /// The page has no stage.
+    NoStage,
+    /// It was not there in time.
+    Late,
+}
+
+/// Show the application afresh at `path`.
+pub(crate) async fn up(driver: &WebDriver, path: &str, push: bool) -> Result<Shown> {
+    let script = script!(
+        "stage.up(arguments[0], arguments[1]).then( \
+             () => done(''), error => done(String(error)));"
+    );
+    let args = vec![serde_json::json!(path), serde_json::json!(push)];
+    let answer = call(driver, script, args)
         .await
         .context("showing the application again")?;
 
-    let Some(error) = answer.json().as_str() else {
-        return Ok(false);
+    if answer == true {
+        return Ok(Shown::Late);
+    }
+
+    let Some(error) = answer.as_str() else {
+        return Ok(Shown::NoStage);
     };
 
     ensure!(
         error.is_empty(),
         "showing the application again failed: {error}"
     );
-    Ok(true)
+    Ok(Shown::Yes)
 }
 
 /// How many reasons for loading pages afresh are named.
@@ -240,11 +310,9 @@ fn general(said: &str) -> String {
 
 /// How many history entries the page has.
 pub(crate) async fn history(driver: &WebDriver) -> Result<u64> {
-    driver
-        .execute("return history.length;", Vec::new())
+    answer(driver.execute("return history.length;", Vec::new()))
         .await
         .context("reading the length of the page's history")?
-        .json()
         .as_u64()
         .context("the length of the page's history is not a number")
 }
@@ -356,14 +424,14 @@ impl Forward {
         self.to.send_replace(listener.local_addr()?);
 
         let answer = tokio::select! {
-            answer = driver.execute_async(FORGET, vec![serde_json::json!(!self.forgets)]) => answer,
+            answer = answer(driver.execute_async(FORGET, vec![serde_json::json!(!self.forgets)])) => answer,
             never = clear_site_data(listener) => match never {},
         };
 
         self.to.send_replace(server);
 
         let answer = answer.context("clearing the browser's cache")?;
-        self.forgets = answer.json().as_bool() == Some(true);
+        self.forgets = answer == true;
         Ok(self.forgets)
     }
 
@@ -433,17 +501,17 @@ async fn clear_site_data(listener: TcpListener) -> Infallible {
         match listener.accept().await {
             Ok((stream, _)) => {
                 // Ends once the address leads elsewhere, which cuts it.
-                tokio::spawn(answer(stream));
+                tokio::spawn(clear(stream));
             }
             Err(error) => {
                 tracing::debug!(%error, "accepting a connection to clear the cache");
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         }
     }
 }
 
-async fn answer(mut stream: TcpStream) -> std::io::Result<()> {
+async fn clear(mut stream: TcpStream) -> std::io::Result<()> {
     let mut request = Vec::new();
 
     while !request.ends_with(b"\r\n\r\n") {
@@ -471,7 +539,7 @@ async fn accept(listener: TcpListener, pointed: watch::Receiver<SocketAddr>) {
             Err(error) => {
                 tracing::debug!(%error, "accepting a connection for the page");
                 // Out of descriptors, say, which does not pass at once.
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         }
     }

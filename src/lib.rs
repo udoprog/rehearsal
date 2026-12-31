@@ -444,7 +444,9 @@ impl Config {
     /// application left something else behind that would reach the next, a fresh
     /// page is loaded, as it is where there is no stage, and **the end of the run
     /// says how many pages were, and what was left**. `--fresh-pages` loads one
-    /// for every test.
+    /// for every test. A page that has not been taken down or shown again within
+    /// 5 seconds is replaced by a fresh one too, and one stuck in a script that
+    /// does not end is left along with its browser, with a warning.
     ///
     /// Firefox clears its cache for an answer the page fetches, so a page is
     /// loaded afresh there where its Content-Security-Policy has a `connect-src`
