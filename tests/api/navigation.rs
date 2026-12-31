@@ -1,10 +1,10 @@
 //! `reload`, `reopen_with`, `in_second_tab`, `in_second_window` (and the error watch across all
-//! four), `wait_page`, `visit`, `wait_window`, `in_new_tab`, `in_new_window`, `set_window_size`,
-//! `what_the_page_says` and `local_clock`.
+//! four), `wait_page`, `visit`, `route`, `wait_window`, `in_new_tab`, `in_new_window`,
+//! `set_window_size`, `what_the_page_says` and `local_clock`.
 
 use rehearsal::prelude::*;
 
-use crate::{Page, Pages, eval};
+use crate::{Page, Pages, eval, logged_exactly};
 
 pub const PAGE: Page = Page {
     name: "navigation",
@@ -28,6 +28,12 @@ document.querySelector("[data-test=bump]").addEventListener("click", () => {
 document.querySelector("[data-test=throw]").addEventListener("click", () => {
     setTimeout(() => { throw new Error("thrown in the second tab"); });
 });
+for (const type of ["popstate", "hashchange"]) {
+    addEventListener(type, () => {
+        record(`${type} ${location.pathname}${location.search}${location.hash}`);
+        if (location.search === "?throw") { throw new Error("thrown by the router"); }
+    });
+}
 setTimeout(() => { document.querySelector("[data-window=\"it's\"]").hidden = false; }, 300);
 "##,
 };
@@ -375,6 +381,91 @@ pub async fn visit_goes_and_returns_where_it_was(
 
     ensure!(was == first, "came from {was:?}, not {first:?}");
     driver.wait_texts("[data-test=query]", ["?visited=1"]).await
+}
+
+pub async fn route_tells_the_page_and_keeps_it(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+    driver.mark_page().await?;
+    driver.hold_fetches("download.json").await?;
+    eval(driver, "fetch('/download.json'); return null").await?;
+    driver.press_nth("[data-test=bump]", 0).await?;
+
+    driver.route(&pages.address("elsewhere?a=1")).await?;
+    logged_exactly(driver, ["popstate /elsewhere?a=1"]).await?;
+    driver.route(&pages.address("elsewhere?a=1#there")).await?;
+    logged_exactly(
+        driver,
+        [
+            "popstate /elsewhere?a=1",
+            "popstate /elsewhere?a=1#there",
+            "hashchange /elsewhere?a=1#there",
+        ],
+    )
+    .await?;
+
+    driver.wait_texts("[data-test=loads]", ["1"]).await?;
+    driver.wait_texts("[data-test=bumps]", ["1"]).await?;
+    ensure!(driver.page_kept().await?, "the page lost its mark");
+    ensure!(driver.held_fetches().await? == 1, "the fetch was let go of");
+
+    // Each address has a history entry of its own.
+    driver.webdriver().back().await?;
+    driver.webdriver().back().await?;
+    let url = driver.webdriver().current_url().await?;
+    ensure!(url.as_str() == pages.address(PAGE.name), "back at {url}");
+    Ok(())
+}
+
+pub async fn route_keeps_the_watch(driver: &mut TestDriver, pages: &mut Pages) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    driver.route(&pages.address("navigation?throw")).await?;
+    let seen = driver.error_seen().await?.unwrap_or_default();
+    ensure!(seen.contains("thrown by the router"), "heard {seen:?}");
+    driver.forget_errors().await
+}
+
+pub async fn route_goes_in_the_frame(driver: &mut TestDriver, pages: &mut Pages) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+    driver.in_frame(400, 300).await?;
+
+    driver.route(&pages.address("elsewhere")).await?;
+    logged_exactly(driver, ["popstate /elsewhere"]).await?;
+    ensure!(
+        eval(driver, "return window !== window.top && location.pathname").await? == "/elsewhere",
+        "the page in the frame did not go"
+    );
+    Ok(())
+}
+
+pub async fn route_refuses_what_is_not_on_the_page_origin(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+    let first = pages.address(PAGE.name);
+
+    for url in ["http://localhost:1/navigation", "about:blank", "/elsewhere"] {
+        ensure!(driver.route(url).await.is_err(), "went to {url}");
+        let at = driver.webdriver().current_url().await?;
+        ensure!(at.as_str() == first, "{url} led to {at}");
+    }
+
+    driver.wait_texts("[data-test=log] li", []).await?;
+
+    driver.webdriver().goto("about:blank").await?;
+    let Err(error) = driver.route(&first).await else {
+        bail!("went to the application from a blank page");
+    };
+    let said = format!("{error:#}");
+    ensure!(
+        said.contains(&first) && said.contains("the page is at about:blank"),
+        "the refusal said {said:?}"
+    );
+    Ok(())
 }
 
 pub async fn wait_window_waits_for_a_visible_window(

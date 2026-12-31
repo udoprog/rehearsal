@@ -4,6 +4,7 @@ use gloo_timers::callback::Interval;
 use rehearsal_yew023::Stage;
 use web_sys::Storage;
 use yew::prelude::*;
+use yew_router::prelude::*;
 
 const KEY: &str = "count";
 
@@ -27,6 +28,9 @@ fn app() -> Html {
         stored.and_then(|count| count.parse().ok()).unwrap_or(0u32)
     });
 
+    // Kept nowhere else, so it starts over with the application.
+    let pressed = use_state(|| 0u32);
+
     let server = use_state(String::new);
 
     {
@@ -42,8 +46,10 @@ fn app() -> Html {
 
     let add = {
         let count = count.clone();
+        let pressed = pressed.clone();
 
         Callback::from(move |_: MouseEvent| {
+            pressed.set(pressed.saturating_add(1));
             let next = *count + 1;
 
             if let Some(storage) = storage() {
@@ -58,15 +64,14 @@ fn app() -> Html {
         Interval::new(5000, || {}).forget();
     });
 
-    let path = web_sys::window()
-        .and_then(|window| window.location().pathname().ok())
-        .unwrap_or_default();
+    let path = use_location().map(|location| location.path().to_owned());
 
     html! {
         <main>
             <button data-test="add" onclick={add}>{"Add"}</button>
             <button data-test="leak" onclick={leak}>{"Leak"}</button>
             <output data-test="count">{*count}</output>
+            <output data-test="pressed">{*pressed}</output>
             <output data-test="path">{path}</output>
             <output data-test="server">{&*server}</output>
         </main>
@@ -75,7 +80,7 @@ fn app() -> Html {
 
 #[component(Root)]
 fn root() -> Html {
-    html! { <Stage><App /></Stage> }
+    html! { <Stage><BrowserRouter><App /></BrowserRouter></Stage> }
 }
 
 fn main() {

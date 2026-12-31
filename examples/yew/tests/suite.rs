@@ -205,6 +205,7 @@ mod going {
         driver.go(&format!("{}/next", fixture.url)).await?;
         driver.wait_text(testid("path"), "/next").await?;
         driver.wait_text(testid("count"), "1").await?;
+        driver.wait_text(testid("pressed"), "0").await?;
         driver.wait_text(testid("server"), &fixture.name).await?;
         let staged = !std::env::args().any(|arg| arg == "--fresh-pages");
         ensure!((loaded(driver).await? == before) == staged);
@@ -213,6 +214,26 @@ mod going {
         let at = driver.webdriver().current_url().await?;
         ensure!(at.path() == "/start", "back at {at}");
         Ok(())
+    }
+
+    /// Going there as a link does keeps the application too, whatever it has
+    /// running.
+    pub async fn as_a_link_does(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        let before = loaded(driver).await?;
+        driver.press_nth(testid("add"), 0).await?;
+        driver.press_nth(testid("leak"), 0).await?;
+        driver.wait_text(testid("pressed"), "1").await?;
+        driver.mark(testid("path")).await?;
+
+        driver.route(&format!("{}/next", fixture.url)).await?;
+        driver.wait_text(testid("path"), "/next").await?;
+        driver.wait_text(testid("pressed"), "1").await?;
+        ensure!(driver.kept_marked(testid("path")).await? == 1);
+        ensure!(loaded(driver).await? == before, "the page was loaded again");
+
+        driver.webdriver().back().await?;
+        driver.wait_text(testid("path"), "/start").await
     }
 
     /// Something left behind has the page loaded instead.
@@ -234,5 +255,5 @@ rehearsal::harness! {
     App;
     in_place::{one, two, three},
     left_behind::{a_timer, a_hold, a_mark, a_closed_tab},
-    going::{in_place, afresh_where_something_is_left},
+    going::{in_place, as_a_link_does, afresh_where_something_is_left},
 }

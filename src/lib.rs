@@ -125,6 +125,9 @@
 //! of its own, and a fresh page is loaded wherever something was left behind that
 //! would reach the next test. [`examples/yew`] is an application with such a suite.
 //!
+//! Within a test, [`TestDriver::route`] goes to another address as a link in the
+//! application does, staged or not, and takes nothing down.
+//!
 //! <br>
 //!
 //! ## The frontend
@@ -200,6 +203,7 @@
 //! [`Frontend::Trunk(dir)`]: crate::Frontend::Trunk
 //! [`Frontend::Trug(dir)`]: crate::Frontend::Trug
 //! [`harness!`]: crate::harness!
+//! [`TestDriver::route`]: crate::TestDriver::route
 //! [`TestDriver::snapshot`]: crate::TestDriver::snapshot
 //! [`TestDriver`]: crate::TestDriver
 //! [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023

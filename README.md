@@ -128,6 +128,9 @@ The suite asks for it with [`Config::staged`]. Every test still gets a fixture
 of its own, and a fresh page is loaded wherever something was left behind that
 would reach the next test. [`examples/yew`] is an application with such a suite.
 
+Within a test, [`TestDriver::route`] goes to another address as a link in the
+application does, staged or not, and takes nothing down.
+
 <br>
 
 ## The frontend
@@ -205,6 +208,7 @@ cargo test -p app-e2e -- --last-session    # what did not pass last time
 [`Frontend::Trunk(dir)`]: https://docs.rs/rehearsal/latest/rehearsal/enum.Frontend.html#variant.Trunk
 [`Frontend::Trug(dir)`]: https://docs.rs/rehearsal/latest/rehearsal/enum.Frontend.html#variant.Trug
 [`harness!`]: https://docs.rs/rehearsal/latest/rehearsal/macro.harness.html
+[`TestDriver::route`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html#method.route
 [`TestDriver::snapshot`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html#method.snapshot
 [`TestDriver`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html
 [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023

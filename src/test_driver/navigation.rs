@@ -143,6 +143,74 @@ impl TestDriver {
         self.rewatch().await
     }
 
+    /// **Go to `url` as a link in the application does**, which keeps the page,
+    /// what the application holds and its connections. [`Self::go`] and
+    /// [`Self::visit`] start the application afresh instead.
+    ///
+    /// The address gets a history entry of its own, and the page hears of it
+    /// as it does of the back button: a `popstate` event, and a `hashchange`
+    /// where the fragment is another. That is what a router listens for, among
+    /// them `yew-router`. An application that does not listen shows nothing
+    /// new.
+    ///
+    /// Nothing else is touched: the error watch, [marks](Self::mark_page), held
+    /// fetches and the frame the driver is in stay as they are. After
+    /// [`Self::in_frame`] it is the page in the frame that goes there.
+    ///
+    /// This does not wait for the application to have shown the address. Fails,
+    /// going nowhere, where `url` is not on the origin of the page.
+    ///
+    /// ```no_run
+    /// # async fn route(driver: &rehearsal::TestDriver, base: &str) -> anyhow::Result<()> {
+    /// driver.route(&format!("{base}/settings")).await?;
+    /// driver.wait_page("settings").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn route(&self, url: &str) -> Result<()> {
+        tracing::trace!(url, "Going within the application");
+
+        let to = url
+            .parse::<Url>()
+            .with_context(|| format!("{url:?} is not a whole address"))?;
+
+        // A staged page is at the address it is loaded through, unless the test
+        // went to the server's own.
+        let refused = self
+            .inner
+            .execute(
+                "const [mark, ...urls] = arguments; \
+                 const frame = window.top.document.querySelector(`iframe[${mark}]`); \
+                 const page = frame ? frame.contentWindow : window.top; \
+                 const was = new URL(page.location.href); \
+                 const to = urls.map(url => new URL(url)) \
+                     .find(url => url.origin === was.origin && url.origin !== 'null'); \
+                 if (!to) { return `the page is at ${was.href}, on another origin`; } \
+                 page.history.pushState(null, '', to.href); \
+                 if (page.location.href !== to.href) { \
+                     return `the browser left the page at ${page.location.href}`; \
+                 } \
+                 page.dispatchEvent(new page.PopStateEvent('popstate', { state: null })); \
+                 if (to.hash !== was.hash) { \
+                     page.dispatchEvent(new page.HashChangeEvent('hashchange', \
+                         { oldURL: was.href, newURL: to.href })); \
+                 } \
+                 return null;",
+                vec![
+                    serde_json::json!(FRAME_MARK),
+                    serde_json::json!(self.address(to.as_str())),
+                    serde_json::json!(to.as_str()),
+                ],
+            )
+            .await
+            .with_context(|| format!("going to {url} within the application"))?;
+
+        if let Some(why) = refused.json().as_str() {
+            bail!("cannot go to {url} within the application: {why}");
+        }
+
+        Ok(())
+    }
+
     /// Show `url` in the page the browser is in. Answers `false` where it has
     /// to be loaded instead.
     async fn show_in_place(&self, url: &str) -> Result<bool> {
