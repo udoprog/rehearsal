@@ -66,6 +66,7 @@ impl TestDriver {
         tracing::trace!(?by, "Marking elements");
 
         poll(
+            Some(self.inner.handle()),
             self.wait_timeout,
             || format!("Timed out after {:?} marking {by}", self.wait_timeout),
             async || {
@@ -93,6 +94,7 @@ impl TestDriver {
         tracing::trace!(?by, "Counting marked elements kept");
 
         poll(
+            Some(self.inner.handle()),
             self.wait_timeout,
             || {
                 format!(

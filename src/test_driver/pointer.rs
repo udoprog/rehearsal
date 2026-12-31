@@ -233,6 +233,7 @@ impl TestDriver {
         let mut refused = None;
 
         let pressed = poll(
+            Some(self.inner.handle()),
             self.wait_timeout,
             || timeout.clone(),
             async || {

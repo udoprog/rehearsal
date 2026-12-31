@@ -504,3 +504,222 @@ pub async fn timeouts_are_ordered(driver: &mut TestDriver, pages: &mut Pages) ->
 
     Ok(())
 }
+
+/// The time between the end of one look and the start of the next, the
+/// shortest of several, where the look before it ran `script` in the page.
+///
+/// The first sleep of a wait is left out: where nothing listened to the page
+/// before it, it does not know that nothing changed.
+async fn shortest_sleep(driver: &TestDriver, script: &str) -> Result<Duration> {
+    let looked = Cell::new(None::<Instant>);
+    let shortest = Cell::new(Duration::MAX);
+    let looks = Cell::new(0);
+
+    // More than one wait, since one that is woken for nothing time and again
+    // sleeps for longer.
+    for _ in 0..10 {
+        looks.set(0);
+        looked.set(None);
+
+        driver
+            .wait_until("the fourth look", async || {
+                if let Some(looked) = looked.get()
+                    && looks.get() > 1
+                {
+                    shortest.set(shortest.get().min(looked.elapsed()));
+                }
+
+                driver.webdriver().execute(script, Vec::new()).await?;
+                looks.set(looks.get() + 1);
+                looked.set(Some(Instant::now()));
+                Ok(looks.get() == 4)
+            })
+            .await?;
+    }
+
+    Ok(shortest.get())
+}
+
+const CHANGE: &str = "document.body.dataset.changed = Math.random();";
+const CHANGE_SOON: &str =
+    "setTimeout(() => { document.body.dataset.changed = Math.random(); }, 5);";
+
+fn ensure_woken(what: &str, slept: Duration) -> Result<()> {
+    ensure!(
+        slept < rehearsal::POLL_INTERVAL,
+        "{what} did not wake the wait, which slept for {slept:?} at least"
+    );
+    Ok(())
+}
+
+pub async fn a_change_wakes_a_wait(driver: &mut TestDriver, pages: &mut Pages) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    ensure_woken(
+        "a change during the look",
+        shortest_sleep(driver, CHANGE).await?,
+    )?;
+    ensure_woken(
+        "a change during the sleep",
+        shortest_sleep(driver, CHANGE_SOON).await?,
+    )?;
+
+    // Without the timers the last ones left running, and once the page has made
+    // the one change it makes by itself.
+    pages.open(driver, &PAGE).await?;
+    driver.find_one_by("[data-test=late]:not([hidden])").await?;
+    let slept = shortest_sleep(driver, "return 1;").await?;
+    // The timers count whole milliseconds.
+    ensure!(
+        slept >= rehearsal::POLL_INTERVAL - Duration::from_millis(1),
+        "a page that did not change was looked at again after {slept:?}"
+    );
+    Ok(())
+}
+
+pub async fn a_change_wakes_a_wait_in_a_frame(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+    driver.in_frame(400, 300).await?;
+    ensure_woken(
+        "a change in the frame",
+        shortest_sleep(driver, CHANGE_SOON).await?,
+    )
+}
+
+pub async fn a_change_wakes_a_wait_on_a_page_that_blocks_scripts(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    driver
+        .webdriver()
+        .goto(pages.address(crate::scripts::LOCKED_NAME))
+        .await?;
+    ensure_woken("a change", shortest_sleep(driver, CHANGE_SOON).await?)
+}
+
+/// How often a wait that gives up after [`BRIEF`] looked.
+async fn looks_until_given_up(driver: &TestDriver) -> Result<u128> {
+    let looks = Cell::new(0);
+
+    let given_up = driver
+        .wait_until_within(BRIEF, "nothing", async || {
+            looks.set(looks.get() + 1);
+            driver.count("[data-test=nothing]").await?;
+            Ok(false)
+        })
+        .await;
+
+    ensure!(given_up.is_err(), "a wait for nothing was answered");
+    Ok(looks.get())
+}
+
+pub async fn a_page_that_keeps_changing_is_not_looked_at_all_the_time(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let interval = rehearsal::POLL_INTERVAL.as_millis();
+    let most = BRIEF.as_millis() / interval;
+
+    let looks = looks_until_given_up(driver).await?;
+    ensure!(
+        looks <= most + 3,
+        "a quiet page was looked at {looks} times"
+    );
+
+    crate::eval(
+        driver,
+        "setInterval(() => { document.body.dataset.changed = Math.random(); }, 1);",
+    )
+    .await?;
+
+    let looks = looks_until_given_up(driver).await?;
+    ensure!(looks <= most + 6, "a busy page was looked at {looks} times");
+    Ok(())
+}
+
+/// The timers of a page may be replaced, by a test or by the page itself.
+pub async fn a_wait_does_without_the_timers_of_the_page(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+    crate::eval(
+        driver,
+        "const page = window.wrappedJSObject ?? window; \
+         const stopped = () => 0; \
+         page.setTimeout = typeof exportFunction === 'function' \
+             ? exportFunction(stopped, page) : stopped;",
+    )
+    .await?;
+
+    let looks = looks_until_given_up(driver).await?;
+    ensure!(looks >= 3, "looked {looks} times without the page's timers");
+    Ok(())
+}
+
+/// Running a script would dismiss the dialog a wait is there for.
+pub async fn a_wait_leaves_a_dialog_open(driver: &mut TestDriver, pages: &mut Pages) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    for after in [0, 40, 70, 100] {
+        crate::eval(
+            driver,
+            &format!(
+                "setTimeout(() => {{ \
+                     document.body.dataset.sure = confirm('sure?'); }}, {after});"
+            ),
+        )
+        .await?;
+
+        driver
+            .wait_until("the dialog", async || {
+                Ok(driver.webdriver().get_alert_text().await.is_ok())
+            })
+            .await?;
+
+        driver.webdriver().accept_alert().await?;
+        driver.find_one_by("body[data-sure=true]").await?;
+        crate::eval(driver, "delete document.body.dataset.sure;").await?;
+    }
+
+    Ok(())
+}
+
+pub async fn a_wait_goes_on_where_the_page_is_gone(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let web = driver.webdriver();
+    let first = web.window().await?;
+    let second = web.new_tab().await?;
+    web.switch_to_window(second).await?;
+    web.close_window().await?;
+
+    let looks = Cell::new(0);
+    let start = Instant::now();
+
+    driver
+        .wait_until("the fifth look", async || {
+            looks.set(looks.get() + 1);
+            let asked = driver.count("body").await;
+            ensure!(asked.is_err(), "a closed tab answered");
+            Ok(looks.get() == 5)
+        })
+        .await?;
+
+    let took = start.elapsed();
+    web.switch_to_window(first).await?;
+
+    ensure!(
+        took >= rehearsal::POLL_INTERVAL * 4,
+        "five looks at a closed tab took {took:?}"
+    );
+    Ok(())
+}

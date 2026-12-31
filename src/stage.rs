@@ -48,12 +48,10 @@ macro_rules! script {
 /// before, or `None` where the page has no stage.
 ///
 /// What a test put on the page through WebDriver is out of the page's own sight
-/// in Firefox, so it is looked for here.
+/// in Firefox, so it is looked for here. What its waits left is taken away.
 pub(crate) async fn down(driver: &WebDriver, keep: bool) -> Result<Option<Vec<String>>> {
-    let answer = driver
-        .execute_async(
-            script!(
-                "const ours = [window, document, WebSocket] \
+    let script = script!(
+        "const ours = [window, document, WebSocket] \
                      .flatMap(on => Object.getOwnPropertyNames(on)) \
                      .filter(name => name.startsWith('__e2e')); \
                  if (ours.length > 0) { \
@@ -63,7 +61,10 @@ pub(crate) async fn down(driver: &WebDriver, keep: bool) -> Result<Option<Vec<St
                  stage.down(arguments[0]).then( \
                      left => done(left), \
                      error => done(JSON.stringify([`an error: ${error}`])));"
-            ),
+    );
+    let answer = driver
+        .execute_async(
+            format!("{}{script}", crate::waking::STOP),
             vec![serde_json::json!(keep)],
         )
         .await

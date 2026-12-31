@@ -101,9 +101,22 @@ async fn serve(mut stream: TcpStream, dist: Arc<Path>, name: Arc<str>) -> Result
 impl App {
     /// Check that nothing of any other test is here.
     async fn is_fresh(&self, driver: &TestDriver, path: &str) -> Result<()> {
+        ensure!(
+            !watched(driver).await?,
+            "the page is still watched for the waits of the test before"
+        );
         driver.wait_text(testid("server"), &self.name).await?;
         driver.wait_text(testid("count"), "0").await?;
         driver.wait_text(testid("path"), path).await?;
+        // A wait that has to sleep watches the page.
+        let slept = std::cell::Cell::new(false);
+        driver
+            .wait_until("the second look", async || {
+                driver.count("body").await?;
+                Ok(slept.replace(true))
+            })
+            .await?;
+        ensure!(watched(driver).await?, "the page is not watched for a wait");
         ensure!(driver.local_storage("count").await?.is_none());
         ensure!(driver.webdriver().title().await? == "Counter");
         let size = size(driver).await?;
@@ -114,6 +127,18 @@ impl App {
 
 fn testid(name: &str) -> By {
     By::Css(format!("[data-test={name}]"))
+}
+
+/// Whether the page is watched for changes that wake a wait.
+async fn watched(driver: &TestDriver) -> Result<bool> {
+    let watched = driver
+        .webdriver()
+        .execute(
+            "return Symbol.for('rehearsal.changes') in document;",
+            Vec::new(),
+        )
+        .await?;
+    Ok(watched.json().as_bool() == Some(true))
 }
 
 /// When the page was loaded, which tells one load from another.

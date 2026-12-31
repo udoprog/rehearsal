@@ -6,12 +6,17 @@
 //! [`TestElement`]: crate::TestElement
 
 use std::fmt;
+use std::sync::Arc;
 
 use anyhow::Result;
 use thirtyfour::prelude::*;
-use tokio::time::{self, Duration, Instant};
+use thirtyfour::session::handle::SessionHandle;
+use tokio::time::{Duration, Instant};
 
-/// How often a pending observation is repeated.
+use crate::waking::{self, Sleeps};
+
+/// How often a pending observation is repeated while the page does not change.
+/// One that does is looked at sooner.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// How long any one observation of a page that is already up may take to agree.
@@ -94,8 +99,9 @@ fn said(
 }
 
 /// **Repeat `attempt` until it answers, or `timeout` passes**, looking again
-/// every [`POLL_INTERVAL`]. Running out of time is an [`OutOfTime`] saying
-/// what `waited` says was being waited for.
+/// once `page` has changed, and every [`POLL_INTERVAL`] where it has not; see
+/// [`Sleeps`]. Running out of time is an [`OutOfTime`] saying what `waited`
+/// says was being waited for.
 ///
 /// A poll inside a wait gives up no later than that wait does, and every
 /// lookup an attempt makes is bounded by what is left of the poll's deadline;
@@ -111,6 +117,7 @@ fn said(
 /// it, and the next attempt finds it afresh. Should the poll run out of time,
 /// the last such error is attached to the timeout, since it may be why.
 pub(crate) async fn poll<T>(
+    page: Option<&Arc<SessionHandle>>,
     timeout: Duration,
     waited: impl FnOnce() -> String,
     mut attempt: impl AsyncFnMut() -> Result<Option<T>>,
@@ -120,6 +127,7 @@ pub(crate) async fn poll<T>(
     let passed = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
 
     let mut stale = None;
+    let mut sleeps = Sleeps::new(page);
     // Only `--timings` reads these, so a run without it formats nothing.
     let began = crate::timings::active().then(Instant::now);
     let mut attempts = 0usize;
@@ -129,7 +137,9 @@ pub(crate) async fn poll<T>(
             loop {
                 attempts += 1;
 
-                match attempt().await {
+                let (answer, asked) = waking::noting(attempt()).await;
+
+                match answer {
                     Ok(Some(found)) => return Ok(Some(found)),
                     Ok(None) => {}
                     Err(error) if error.downcast_ref::<OutOfTime>().is_some() && passed() => {}
@@ -143,7 +153,7 @@ pub(crate) async fn poll<T>(
                     return Ok(None);
                 }
 
-                time::sleep(POLL_INTERVAL).await;
+                sleeps.sleep(asked).await?;
             }
         })
         .await?;
@@ -213,6 +223,7 @@ macro_rules! common {
             self.waiting.on(&what);
 
             crate::finding::poll(
+                Some(self.inner.handle()),
                 timeout,
                 || format!("Timed out after {timeout:?} waiting for {what}"),
                 async || Ok(condition().await?.then_some(())),
@@ -436,6 +447,7 @@ macro_rules! common {
             tracing::trace!(?by, "Finding one element");
 
             crate::finding::poll(
+                Some(self.inner.handle()),
                 self.wait_timeout,
                 || format!("Timed out after {:?} waiting for {by}", self.wait_timeout),
                 async || {
@@ -496,6 +508,7 @@ macro_rules! common {
             tracing::trace!(?by, "Acting on one element");
 
             crate::finding::poll(
+                Some(self.inner.handle()),
                 self.wait_timeout,
                 || format!("Timed out after {:?} acting on {by}", self.wait_timeout),
                 async || {
@@ -537,6 +550,7 @@ macro_rules! common {
             tracing::trace!(?by, index, "Finding one of several elements");
 
             crate::finding::poll(
+                Some(self.inner.handle()),
                 self.wait_timeout,
                 || format!("Timed out after {:?} waiting for {by} at {index}", self.wait_timeout),
                 async || Ok(self.find_all(by.clone()).await?.into_iter().nth(index)),
@@ -683,7 +697,7 @@ mod tests {
     async fn a_slow_lookup_does_not_carry_a_wait_past_its_deadline() -> Result<()> {
         let start = Instant::now();
 
-        let result = poll(Duration::from_millis(300), waited, async || {
+        let result = poll(None, Duration::from_millis(300), waited, async || {
             slow_find(Duration::from_secs(3)).await
         })
         .await;
@@ -702,8 +716,9 @@ mod tests {
     async fn a_poll_inside_a_wait_gives_up_with_it() -> Result<()> {
         let start = Instant::now();
 
-        let result = poll(Duration::from_millis(300), waited, async || {
+        let result = poll(None, Duration::from_millis(300), waited, async || {
             poll(
+                None,
                 Duration::from_secs(5),
                 || String::from("the inner poll"),
                 async || Ok(None::<()>),
@@ -726,7 +741,7 @@ mod tests {
     async fn a_poll_without_end_goes_on_until_it_is_answered() -> Result<()> {
         let mut attempts = 0;
 
-        poll(Duration::MAX, waited, async || {
+        poll(None, Duration::MAX, waited, async || {
             attempts += 1;
             assert_eq!(bounded(Duration::from_secs(5)), Duration::from_secs(5));
             Ok((attempts == 1000).then_some(()))
@@ -738,8 +753,9 @@ mod tests {
     async fn a_poll_without_end_inside_a_wait_gives_up_with_it() -> Result<()> {
         let start = Instant::now();
 
-        let result = poll(Duration::from_millis(300), waited, async || {
+        let result = poll(None, Duration::from_millis(300), waited, async || {
             poll(
+                None,
                 Duration::MAX,
                 || String::from("the inner poll"),
                 async || Ok(None::<()>),
@@ -760,7 +776,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_lookup_out_of_its_own_time_is_still_a_failure() -> Result<()> {
-        let result = poll(Duration::from_secs(60), waited, async || {
+        let result = poll(None, Duration::from_secs(60), waited, async || {
             slow_find(Duration::from_secs(10)).await
         })
         .await;
@@ -777,7 +793,7 @@ mod tests {
     async fn an_attempt_that_fails_is_not_retried() -> Result<()> {
         let mut attempts = 0;
 
-        let result = poll(Duration::from_secs(1), waited, async || {
+        let result = poll(None, Duration::from_secs(1), waited, async || {
             attempts += 1;
             Err::<Option<()>, _>(anyhow!("broken"))
         })
@@ -792,7 +808,7 @@ mod tests {
     async fn a_stale_element_is_looked_for_again() -> Result<()> {
         let mut attempts = 0;
 
-        let found = poll(Duration::from_secs(1), waited, async || {
+        let found = poll(None, Duration::from_secs(1), waited, async || {
             attempts += 1;
 
             if attempts < 3 {
@@ -809,7 +825,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_poll_that_only_met_stale_elements_says_so_when_it_gives_up() -> Result<()> {
-        let result = poll(Duration::from_millis(300), waited, async || {
+        let result = poll(None, Duration::from_millis(300), waited, async || {
             Err::<Option<()>, _>(stale().context("reading the row"))
         })
         .await;
@@ -861,9 +877,11 @@ mod tests {
     async fn a_wait_is_counted_only_while_timings_are_collected() -> Result<()> {
         let timings = std::rc::Rc::new(std::cell::RefCell::new(crate::timings::Timings::default()));
 
-        crate::timings::within(Some(&timings), async {
+        let took = crate::timings::within(Some(&timings), async {
             let mut looks = 0;
+            let start = Instant::now();
             poll(
+                None,
                 Duration::from_secs(5),
                 || String::from("Timed out after 5s waiting for #ready"),
                 async || {
@@ -872,14 +890,17 @@ mod tests {
                 },
             )
             .await?;
+            let took = start.elapsed();
 
             let missed = poll(
+                None,
                 Duration::from_millis(100),
                 || String::from("Timed out after 100ms waiting for #never"),
                 async || Ok(None::<()>),
             )
             .await;
-            ensure_err(missed)
+            ensure_err(missed)?;
+            anyhow::Ok(took)
         })
         .await?;
 
@@ -890,13 +911,14 @@ mod tests {
             };
             assert_eq!(ready.what, "waiting for #ready");
             assert_eq!(ready.attempts, 4);
-            assert_eq!(ready.took, POLL * 3);
+            assert_eq!(ready.took, took);
             assert_eq!(never.what, "Timed out after 100ms waiting for #never");
             assert_eq!(never.took, Duration::from_millis(100));
         }
 
         let asked = std::cell::Cell::new(false);
         poll(
+            None,
             Duration::from_secs(5),
             || {
                 asked.set(true);
@@ -909,8 +931,6 @@ mod tests {
         assert_eq!(timings.borrow().waits.len(), 2);
         Ok(())
     }
-
-    const POLL: Duration = super::POLL_INTERVAL;
 
     fn ensure_err(result: Result<()>) -> Result<()> {
         match result {

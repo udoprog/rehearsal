@@ -251,6 +251,7 @@ mod sessions;
 mod stage;
 mod test_driver;
 mod timings;
+mod waking;
 
 pub use self::dist::{dist, target_dir, workspace_root};
 pub use self::driver::Engine;

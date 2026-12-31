@@ -319,6 +319,13 @@ mod suite {
             wait_count_from_refuses_a_count_that_did_not_change,
             element_waits_are_scoped_to_the_element,
             timeouts_are_ordered,
+            a_change_wakes_a_wait,
+            a_change_wakes_a_wait_in_a_frame,
+            a_change_wakes_a_wait_on_a_page_that_blocks_scripts,
+            a_page_that_keeps_changing_is_not_looked_at_all_the_time,
+            a_wait_does_without_the_timers_of_the_page,
+            a_wait_leaves_a_dialog_open,
+            a_wait_goes_on_where_the_page_is_gone,
         },
         finding::{
             find_one_by_answers_the_one_match,

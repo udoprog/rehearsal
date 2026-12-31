@@ -23,6 +23,7 @@ use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
 use crate::stage::{Forward, HISTORY_LIMIT};
 use crate::test_driver::viewport::{self, Viewport};
 use crate::timings::{Phase, phase};
+use crate::waking;
 use crate::{Engine, Fixture, TestDriver};
 
 /// **What a test last asked to wait for**, in the words the test used.
@@ -201,11 +202,14 @@ impl Browser {
         let url = format!("http://{}", webdriver.address);
         let connected = webdriver
             .during(deadline, "startup", async {
+                let client = waking::Client::new()?;
+                let open = |caps| WebDriver::builder(&url, caps).client(client.clone());
+
                 if !caps.contains_key(BIDI) {
-                    return Ok((WebDriver::new(&url, caps).await?, None));
+                    return Ok((open(caps).await?, None));
                 }
 
-                match WebDriver::new(&url, caps.clone()).await {
+                match open(caps.clone()).await {
                     Ok(driver) => {
                         let viewport = Viewport::connect(&driver).await;
                         Ok((driver, viewport))
@@ -213,7 +217,7 @@ impl Browser {
                     Err(error) if refused(&error) => {
                         caps.remove(BIDI);
                         caps.remove(DIALOGS);
-                        let driver = WebDriver::new(&url, caps).await?;
+                        let driver = open(caps).await?;
                         viewport::unavailable(error);
                         Ok((driver, None))
                     }
@@ -469,6 +473,7 @@ impl Browser {
         let kept = async {
             let kept = self.clear_session().await?;
             self.driver.unsize_page().await?;
+            self.driver.inner.execute(waking::STOP, Vec::new()).await?;
             Ok(kept)
         }
         .await;
@@ -1492,6 +1497,7 @@ mod browser_tests {
     const ASKING: &str = "data:text/html,<p id='pad'>pad</p><p id='told'></p>\
         <button id='ask' onclick='setTimeout(ask)'></button>\
         <button id='twice' onclick='setTimeout(() => { ask(); ask(); })'></button>\
+        <button id='late' onclick='setTimeout(ask, 80)'></button>\
         <script>\
         function ask() { told.textContent += confirm('Really?') + ' '; }\
         </script>";
@@ -1545,7 +1551,12 @@ mod browser_tests {
             }
 
             driver.inner.dismiss_alert().await?;
-            driver.wait_text("#told", "true false").await
+            driver.wait_text("#told", "true false").await?;
+
+            // One that opens only once the wait for it is under way.
+            ask(driver, "#late").await?;
+            driver.inner.accept_alert().await?;
+            driver.wait_text("#told", "true false true").await
         }
         .await;
 
