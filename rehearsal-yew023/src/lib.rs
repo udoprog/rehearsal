@@ -9,7 +9,7 @@
 //! WebAssembly, which is most of what a short test costs. A [`Stage`] takes the
 //! application down and mounts it afresh in the page that is already there.
 //!
-//! # Usage
+//! ## Usage
 //!
 //! Wrap the whole application in a [`Stage`]:
 //!
@@ -33,7 +33,7 @@
 //!
 //! Where no test drives the browser, a [`Stage`] only shows its children.
 //!
-//! # What is reset
+//! ## What is reset
 //!
 //! Everything under the [`Stage`] is dropped and created again, so component
 //! state, contexts and whatever they clean up after themselves go with it.
