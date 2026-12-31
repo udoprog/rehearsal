@@ -420,6 +420,12 @@ impl Engine {
             Engine::Chrome => {
                 let mut caps = DesiredCapabilities::chrome();
 
+                // Chrome otherwise ignores what a frame pushes or replaces in
+                // its history past 200 times in 10 seconds, which tests that
+                // share a page can reach together. Firefox turns its own such
+                // limit off when it is driven.
+                caps.add_arg("--disable-ipc-flooding-protection")?;
+
                 if !headed {
                     caps.add_arg("--headless=new")?;
                     caps.add_arg(CHROME_MOUSE)?;
@@ -973,12 +979,15 @@ mod tests {
             let caps = Engine::Chrome
                 .with_preferences(headed, None, None, None)
                 .unwrap();
-            // A headed one may be given no options at all.
-            let given = caps
-                .get("goog:chromeOptions")
-                .and_then(|options| options["args"].as_array())
-                .map_or(&[][..], Vec::as_slice);
+            let given = caps.get("goog:chromeOptions").unwrap()["args"]
+                .as_array()
+                .unwrap();
 
+            assert!(
+                given
+                    .iter()
+                    .any(|a| a == "--disable-ipc-flooding-protection")
+            );
             for arg in [
                 "--headless=new",
                 "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",

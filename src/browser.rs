@@ -2797,12 +2797,7 @@ mod browser_tests {
 
         use crate::stage::history_limit;
 
-        // Firefox drops the entries of a frame that a script has added, so these
-        // are the page's own.
-        const STAGE: &str = "<p>staged</p>\
-            <iframe src=/frame></iframe><iframe src=/frame></iframe><iframe src=/frame></iframe><iframe src=/frame></iframe>\
-            <iframe src=/frame></iframe><iframe src=/frame></iframe><iframe src=/frame></iframe><iframe src=/frame></iframe>\
-            <script>\
+        const STAGE: &str = "<p>staged</p><script>\
             window.rehearsalStage = {\
                 down: async () => '[]',\
                 up: async path => history.replaceState(null, '', path),\
@@ -2825,18 +2820,13 @@ mod browser_tests {
                     while let Ok((mut stream, _)) = listener.accept().await {
                         // A connection may be opened and nothing asked on it.
                         tokio::spawn(async move {
-                            let mut request = [0; 8192];
-                            let Ok(1..) = stream.read(&mut request).await else {
+                            let Ok(1..) = stream.read(&mut [0; 8192]).await else {
                                 return;
-                            };
-                            let page = match request.starts_with(b"GET /frame ") {
-                                true => "<p>frame</p>",
-                                false => STAGE,
                             };
                             let response = format!(
                                 "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
-                                 content-length: {}\r\nconnection: close\r\n\r\n{page}",
-                                page.len()
+                                 content-length: {}\r\nconnection: close\r\n\r\n{STAGE}",
+                                STAGE.len()
                             );
                             _ = stream.write_all(response.as_bytes()).await;
                         });
@@ -2856,18 +2846,14 @@ mod browser_tests {
             }
         }
 
-        /// Push entries until the page has `entries` of them. A browser takes no
-        /// more than 200 within 10 seconds from one frame, so its frames take
-        /// turns.
+        /// Push entries until the page has `entries` of them.
         async fn fill(driver: &TestDriver, entries: u64) -> Result<()> {
-            const FILL: &str = "\
-                const entries = arguments[0]; \
-                for (let i = 0; history.length < entries && i < 2 * entries; i++) \
-                    frames[i % frames.length].history.pushState(null, ''); \
-                return history.length;";
-
-            let args = vec![serde_json::json!(entries)];
-            let length = driver.inner.execute(FILL, args).await?.json().clone();
+            let script = format!(
+                "for (let i = 0; history.length < {entries} && i < {entries}; i++) \
+                     history.pushState(null, ''); \
+                 return history.length;"
+            );
+            let length = eval(driver, &script).await?;
             ensure!(length == entries, "{length} entries, not {entries}");
             Ok(())
         }
@@ -2915,6 +2901,20 @@ mod browser_tests {
             ensure!(
                 *back == serde_json::json!(["/", limit + 1]),
                 "back at {back}"
+            );
+
+            // More than the 200 in 10 seconds that a browser takes when it is
+            // not driven. The first replaces the entry gone back from.
+            let rushed = eval(
+                &browser.driver,
+                "for (let i = 1; i <= 300; i++) history.pushState(i, '', '/' + i); \
+                 return [history.state, location.pathname, history.length];",
+            )
+            .await?;
+            let length = (limit + 300).min(engine.history_entries());
+            ensure!(
+                rushed == serde_json::json!([300, "/300", length]),
+                "300 pushes in a row left {rushed}, not {length} entries"
             );
 
             // The browser keeps as many as it is taken to.
