@@ -80,7 +80,13 @@ fn app() -> Html {
 
 #[component(Root)]
 fn root() -> Html {
-    html! { <Stage><BrowserRouter><App /></BrowserRouter></Stage> }
+    html! {
+        <>
+            <Stage><BrowserRouter><App /></BrowserRouter></Stage>
+            // Not the stage's to reset, so what is put in it has to be noticed.
+            <div id="overlays"></div>
+        </>
+    }
 }
 
 fn main() {

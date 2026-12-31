@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use rehearsal::prelude::*;
 use rehearsal::{Config, Fixture, Frontend};
@@ -131,6 +132,8 @@ impl App {
             "history.pushState is replaced"
         );
         ensure!(driver.webdriver().title().await? == "Counter");
+        let ran = ran(driver).await?;
+        ensure!(ran.is_empty(), "still running: {ran:?}");
         let size = size(driver).await?;
         ensure!(size.0 == 1600, "it starts at {size:?}");
         Ok(())
@@ -175,6 +178,20 @@ async fn in_page(driver: &TestDriver, script: &str) -> Result<()> {
         )
         .await?;
     Ok(())
+}
+
+/// Which of the timers [`left_behind::timers`] starts have run since the
+/// application was shown.
+async fn ran(driver: &TestDriver) -> Result<Vec<String>> {
+    let ran = driver
+        .webdriver()
+        .execute(
+            "return ['timeout', 'interval', 'frame'] \
+                 .filter(name => name in document.body.dataset);",
+            Vec::new(),
+        )
+        .await?;
+    Ok(ran.convert()?)
 }
 
 /// Take the application down, and answer with what the stage says is left.
@@ -253,6 +270,138 @@ mod left_behind {
     pub async fn a_timer(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
         fixture.is_fresh(driver, "/start").await?;
         driver.press_nth(testid("leak"), 0).await
+    }
+
+    /// They are cancelled, and the page is kept.
+    pub async fn timers(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        // Longer than a timer is ever waited for.
+        const START: &str = "\
+            const run = name => { document.body.dataset[name] = ''; }; \
+            const frame = () => { run('frame'); requestAnimationFrame(frame); }; \
+            setTimeout(run, 600, 'timeout'); \
+            setInterval(run, 5, 'interval'); \
+            frame();";
+
+        fixture.is_fresh(driver, "/start").await?;
+        let before = loaded(driver).await?;
+        in_page(driver, START).await?;
+        driver
+            .wait_until("the timers to run", async || {
+                Ok(ran(driver).await? == ["timeout", "interval", "frame"])
+            })
+            .await?;
+
+        in_page(driver, START).await?;
+        let started = Instant::now();
+        driver.go(&format!("{}/next", fixture.url)).await?;
+        driver.wait_text(testid("path"), "/next").await?;
+        ensure!((loaded(driver).await? == before) == staged());
+        driver
+            .wait_until("the timeout to be due", async || {
+                Ok(started.elapsed() > Duration::from_millis(650))
+            })
+            .await?;
+        let ran = ran(driver).await?;
+        ensure!(ran.is_empty(), "still running: {ran:?}");
+
+        // For the next test to find gone.
+        in_page(driver, START).await
+    }
+
+    /// A timer is waited for where it may be the end of something, and no other.
+    pub async fn timers_that_end(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+        in_page(
+            driver,
+            "let turns = 5; \
+             const turn = () => { \
+                 if (turns-- > 0) setTimeout(turn); \
+                 else document.body.dataset.turned = ''; \
+             }; \
+             turn(); \
+             setTimeout(() => { document.body.dataset.late = ''; }, 450);",
+        )
+        .await?;
+        let said = take_down(driver).await?;
+        ensure!(said.is_empty(), "it left {said:?}");
+        ensure!(
+            driver.count("body[data-turned]").await? == 1,
+            "it was cut off"
+        );
+        ensure!(driver.count("body[data-late]").await? == 0, "it was late");
+
+        for script in [
+            "const leaving = document.createElement('aside'); \
+             document.body.append(leaving); \
+             setTimeout(() => leaving.remove(), 100);",
+            "const leaving = document.createElement('aside'); \
+             document.getElementById('overlays').append(leaving); \
+             setTimeout(() => leaving.remove(), 100);",
+            "const hear = () => {}; \
+             document.body.addEventListener('click', hear); \
+             setTimeout(() => document.body.removeEventListener('click', hear), 100);",
+        ] {
+            driver.reload().await?;
+            driver.wait_text(testid("server"), &fixture.name).await?;
+            in_page(driver, script).await?;
+            let said = take_down(driver).await?;
+            ensure!(said.is_empty(), "{script} left {said:?}");
+        }
+
+        Ok(())
+    }
+
+    /// What a cancelled timer would have ended, and what cannot be cancelled.
+    pub async fn what_a_timer_leaves(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
+        fixture.is_fresh(driver, "/start").await?;
+
+        for (script, left) in [
+            (
+                "const leaving = document.createElement('aside'); \
+                 document.body.append(leaving); \
+                 setTimeout(() => leaving.remove(), 10000);",
+                "a <aside> in the body",
+            ),
+            (
+                "const leaving = document.createElement('aside'); \
+                 leaving.append(document.createElement('p')); \
+                 document.getElementById('overlays').append(leaving); \
+                 setTimeout(() => leaving.remove(), 10000);",
+                "a <aside> in the div#overlays",
+            ),
+            (
+                "const hear = () => {}; \
+                 document.body.addEventListener('click', hear); \
+                 setTimeout(() => document.body.removeEventListener('click', hear), 10000);",
+                "a click listener on the body",
+            ),
+            (
+                "document.documentElement.addEventListener('click', () => {}, true);",
+                "a click listener on the html",
+            ),
+            (
+                "const hear = () => {}; \
+                 addEventListener('resize', hear); \
+                 setTimeout(() => removeEventListener('resize', hear), 10000);",
+                "a resize listener on the window",
+            ),
+            (
+                "navigator.locks.request('mine', () => new Promise(done => setTimeout(done, 10000)));",
+                "the lock mine",
+            ),
+            (
+                "const turn = () => setTimeout(turn); turn();",
+                "a timeout of 0 ms",
+            ),
+        ] {
+            in_page(driver, script).await?;
+            let said = take_down(driver).await?;
+            ensure!(said == [left], "{script} left {said:?}");
+            driver.reload().await?;
+            driver.wait_text(testid("server"), &fixture.name).await?;
+        }
+
+        Ok(())
     }
 
     pub async fn a_hold(driver: &mut TestDriver, fixture: &mut App) -> Result<()> {
@@ -465,7 +614,7 @@ mod going {
     ) -> Result<()> {
         fixture.is_fresh(driver, "/start").await?;
         let before = loaded(driver).await?;
-        driver.press_nth(testid("leak"), 0).await?;
+        in_page(driver, "addEventListener('resize', () => {});").await?;
         driver.go(&format!("{}/next", fixture.url)).await?;
         driver.wait_text(testid("path"), "/next").await?;
         ensure!(loaded(driver).await? != before, "the page was kept");
@@ -543,7 +692,7 @@ mod on_a_phone {
 rehearsal::harness! {
     App;
     in_place::{one, two, three},
-    left_behind::{a_timer, a_hold, a_replaced_function, replaced_functions, nothing, a_mark, helpers, a_size, a_closed_tab},
+    left_behind::{a_timer, timers, timers_that_end, what_a_timer_leaves, a_hold, a_replaced_function, replaced_functions, nothing, a_mark, helpers, a_size, a_closed_tab},
     going::{in_place, as_a_link_does, afresh_where_something_is_left},
     on_a_phone::{in_place, at_another_address},
 }

@@ -1,7 +1,8 @@
 // The page's half of a stage: what the application under it started and has not
 // ended is counted here, and what it kept is cleared before it is shown again.
 
-/// How long work that ends by itself is waited for once the application is down.
+/// The longest that work which ends by itself is waited for once the application
+/// is down, in milliseconds.
 const DRAIN = 500;
 
 /// Set by the build tools' loaders, by chromedriver, and for a frame's index.
@@ -10,6 +11,11 @@ const NOT_OURS = /^(\d+|wasmBindings|\$?cdc_.*|se_exportedFunctionSymbol|ret_nod
 /// The runner's own error watch, which goes on hearing the next test, and the
 /// listeners routers keep for as long as the page lives.
 const KEPT_LISTENERS = new Set(["error", "unhandledrejection", "popstate", "hashchange"]);
+
+/// Yew hears events for its components on the element it is mounted on, and goes
+/// on doing so once they are gone. Only its options tell its listeners from others:
+/// what else sets these two alone is taken for its own.
+const byYew = options => options?.capture === true && Object.keys(options).join() === "capture,passive";
 
 export const driven = () => navigator.webdriver === true && !("rehearsalStage" in window);
 
@@ -27,7 +33,10 @@ export function install(show) {
   const drain = async () => {
     const until = performance.now() + DRAIN;
     await new Promise(done => wait(done));
-    while (started.ending() && performance.now() < until) await new Promise(done => wait(done, 1));
+    while (started.ending(() => page.changed().length > 0) && performance.now() < until) {
+      await new Promise(done => wait(done, 1));
+    }
+    started.cancel();
   };
 
   window.rehearsalStage = Object.freeze({
@@ -52,23 +61,33 @@ export function install(show) {
 }
 
 /// Count what is started through the page's own functions and has not ended.
+///
+/// Of each, `what` says what it is, `ends` whether it soon does so by itself,
+/// `open` whether it has not where only it can tell, and `cancel` ends it where
+/// nothing then comes of it. The runner's own scripts wait by other means.
 function track() {
   const live = new Map();
   let ids = 0;
 
   // A callback the browser makes once: gone when it has run or is cancelled.
-  const once = (start, stop, name, what) => {
+  const once = (start, stop, name, about) => {
     const begin = window[start].bind(window), cancel = window[stop].bind(window);
     window[start] = (run, ...args) => {
       if (typeof run !== "function") return begin(run, ...args);
       const id = begin((...given) => { live.delete(name + id); return run.apply(window, given); }, ...args);
-      live.set(name + id, what(...args));
+      live.set(name + id, { cancel: () => cancel(id), ...about(...args) });
       return id;
     };
     window[stop] = id => { cancel(id); live.delete(name + id); };
   };
 
-  once("setTimeout", "clearTimeout", "timer ", (ms = 0) => ({ what: `a timeout of ${ms} ms`, ends: ms <= DRAIN }));
+  once("setTimeout", "clearTimeout", "timer ", (ms = 0) => ({
+    what: `a timeout of ${ms} ms`,
+    ends: !(ms > DRAIN),
+    // Without a delay it may be Yew's scheduler, which gives way to the browser
+    // through one and never runs again in this page if that does not come.
+    ...(ms > 0 ? {} : { cancel: undefined }),
+  }));
   once("requestAnimationFrame", "cancelAnimationFrame", "frame ", () => ({ what: "an animation frame", ends: true }));
   if (window.requestIdleCallback) {
     once("requestIdleCallback", "cancelIdleCallback", "idle ", () => ({ what: "an idle callback", ends: true }));
@@ -77,7 +96,7 @@ function track() {
   const { setInterval, clearInterval, clearTimeout } = window;
   window.setInterval = (run, ms = 0, ...args) => {
     const id = setInterval.call(window, run, ms, ...args);
-    live.set(`timer ${id}`, { what: `an interval of ${ms} ms` });
+    live.set(`timer ${id}`, { what: `an interval of ${ms} ms`, cancel: () => clearInterval.call(window, id) });
     return id;
   };
   // Either function ends either kind.
@@ -100,6 +119,13 @@ function track() {
   for (const name of ["arrayBuffer", "blob", "bytes", "formData", "json", "text"]) {
     const read = Response.prototype[name];
     if (read) Response.prototype[name] = function () { return during(`the answer from ${this.url}`, read.call(this)); };
+  }
+
+  // Held for as long as the promise of whoever has it takes, which may be one
+  // that a cancelled timer was to settle.
+  const { request } = window.LockManager?.prototype ?? {};
+  if (request) {
+    LockManager.prototype.request = function (name, ...args) { return during(`the lock ${name}`, request.call(this, name, ...args)); };
   }
 
   // What is held open until it is closed, and how to tell that it is.
@@ -125,7 +151,8 @@ function track() {
     Worker.prototype.terminate = function () { ended.add(this); return terminate.call(this); };
   }
 
-  for (const [target, name] of [[window, "window"], [document, "document"]]) {
+  const { body, documentElement } = document;
+  for (const [target, name] of [[window, "window"], [document, "document"], [documentElement, "html"], [body, "body"]]) {
     const { addEventListener, removeEventListener } = target;
     const heard = new Map();
     const captures = options => typeof options === "object" && options !== null ? !!options.capture : !!options;
@@ -137,6 +164,7 @@ function track() {
     target.addEventListener = (type, listener, options) => {
       addEventListener.call(target, type, listener, options);
       if (!listener || KEPT_LISTENERS.has(type) || options?.signal?.aborted) return;
+      if (target instanceof Element && byYew(options)) return;
       const id = key(type, listener, options);
       live.set(id, { what: `a ${type} listener on the ${name}` });
       options?.signal?.addEventListener("abort", () => live.delete(id));
@@ -151,7 +179,17 @@ function track() {
   const open = () => [...live.values()].filter(({ open }) => !open || open());
 
   return {
-    ending: () => open().some(({ ends }) => ends),
+    /// Whether to wait for something that ends by itself. What can be cancelled
+    /// is worth it only where it may yet clear something away: something else
+    /// here, or what `changed` says there is on the page.
+    ending(changed) {
+      const all = open();
+      const kept = all.filter(({ cancel }) => !cancel);
+      return kept.some(({ ends }) => ends) || (all.some(({ ends }) => ends) && (kept.length > 0 || changed()));
+    },
+    cancel() {
+      for (const [id, { cancel }] of live) if (cancel) { cancel(); live.delete(id); }
+    },
     left() {
       for (const [id, { open }] of live) if (open && !open()) live.delete(id);
       return open().map(({ what }) => what);
@@ -172,7 +210,7 @@ const same = (a, b) => a === b || (!!a && !!b && a.value === b.value && a.get ==
 /// What the page was before the application was first shown on it.
 function remember() {
   const { title } = document;
-  const elements = new Set([...document.head.children, ...document.body.children]);
+  const elements = new Set(document.querySelectorAll("*"));
   const attributes = [document.documentElement, document.body].map(of => [of, [...of.attributes].map(a => [a.name, a.value])]);
   const globals = new Set(Object.getOwnPropertyNames(window));
   // Assigning to one of these leaves a property of its own, which hides the
@@ -231,8 +269,11 @@ function remember() {
         }
       });
       others.forEach(([what, of, name], n) => { if (!same(find(of, name), found[n])) left.push(`${what} replaced`); });
-      for (const element of [...document.head.children, ...document.body.children]) {
-        if (!elements.has(element)) left.push(`a <${element.localName}> in the ${element.parentNode.localName}`);
+      // What is inside a new one goes with it.
+      for (const element of document.querySelectorAll("*")) {
+        const { localName, parentElement: parent } = element;
+        if (elements.has(element) || !elements.has(parent)) continue;
+        left.push(`a <${localName}> in the ${parent.localName}${parent.id && `#${parent.id}`}`);
       }
       return left;
     },

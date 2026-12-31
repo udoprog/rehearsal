@@ -47,10 +47,19 @@ state, contexts and whatever they clean up after themselves go with it.
 Local and session storage, IndexedDB and caches are cleared, and the
 address, the title and the attributes of `<html>` and `<body>` are set back.
 
+Timeouts, intervals, animation frames and idle callbacks the application
+left running are cancelled. One that may yet clear something away is
+waited for, for half a second at most.
+
 Where the application leaves something behind that would reach the next test
-(a timer, a request, a socket, a listener on the window, an element of its
-own in the body), the runner says what it was and loads a fresh page
-instead.
+(a request, a socket, a listener on the window, the document, `<html>` or
+`<body>`, an element of its own anywhere on the page), the runner says what it
+was and loads a fresh page instead.
+
+Listeners on other elements outside the [`Stage`], and changes to their
+attributes, are not noticed. Nor is a listener on `<html>` or `<body>` whose
+options are a `capture` of `true` and a `passive`, and nothing else: that is
+how Yew itself listens there.
 
 The same goes for what a test replaced in the browser and did not put back:
 anything of `history`, `navigator`, `document`, `screen`, `performance`,
@@ -58,8 +67,9 @@ anything of `history`, `navigator`, `document`, `screen`, `performance`,
 prototypes that tests tend to replace, such as `fetch`, `open` and
 `WebSocket.prototype.send`. Other prototypes are not looked at.
 
-**State in a `static` or a `thread_local!` is neither reset nor noticed.**
-Keep such state in a component or a context under the [`Stage`].
+**State in a `static` or a `thread_local!` is neither reset nor noticed**, and
+a timer that was to change it may have been cancelled. Keep such state in a
+component or a context under the [`Stage`].
 
 [`Config::staged`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 [`rehearsal`]: https://docs.rs/rehearsal
