@@ -670,7 +670,8 @@ impl Browser {
 
         phase(Phase::TabReset, async {
             empty_dir(self.driver.downloads.path())?;
-            self.driver.set_window_size(WINDOW.0, WINDOW.1).await
+            let (width, height) = crate::harness::window_size();
+            self.driver.set_window_size(width, height).await
         })
         .await?;
         self.forget_log();
@@ -752,7 +753,8 @@ impl Browser {
             // Only now that the page is gone, so that it cannot start another
             // download into the emptied directory.
             empty_dir(self.driver.downloads.path())?;
-            self.driver.set_window_size(WINDOW.0, WINDOW.1).await
+            let (width, height) = crate::harness::window_size();
+            self.driver.set_window_size(width, height).await
         })
         .await?;
         self.forget_log();
@@ -785,7 +787,8 @@ impl Browser {
         empty_dir(self.driver.downloads.path())?;
         phase(Phase::TabReset, async {
             self.driver.inner.enter_default_frame().await?;
-            self.driver.set_window_size(WINDOW.0, WINDOW.1).await
+            let (width, height) = crate::harness::window_size();
+            self.driver.set_window_size(width, height).await
         })
         .await
     }
@@ -915,7 +918,10 @@ fn refused(error: &WebDriverError) -> bool {
     )
 }
 
-/// The window every test starts with; see [`Browser::reset`].
+/// The window every test starts with where [`Config::window_size`] says nothing;
+/// see [`Browser::reset`].
+///
+/// [`Config::window_size`]: crate::Config::window_size
 pub(crate) const WINDOW: (u32, u32) = (1600, 1000);
 
 /// The words a session that is no longer there says, matched against every link

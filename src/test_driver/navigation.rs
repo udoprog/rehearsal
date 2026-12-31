@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
 use thirtyfour::By;
 
+use crate::TestDriver;
 use crate::driver::with_cleanup;
-use crate::{TestDriver, WINDOW};
 
 /// The attribute marking the frame [`TestDriver::in_frame`] makes.
 pub(super) const FRAME_MARK: &str = "data-e2e-frame";
@@ -811,7 +811,8 @@ impl TestDriver {
 
         let result = async {
             self.inner.switch_to_window(opened.clone()).await?;
-            self.set_window_size(WINDOW.0, WINDOW.1).await?;
+            let (width, height) = crate::harness::window_size();
+            self.set_window_size(width, height).await?;
             self.inner.goto(url.as_str()).await?;
             self.rewatch().await?;
             run().await?;

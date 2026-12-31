@@ -39,6 +39,9 @@ static STAGED: OnceLock<bool> = OnceLock::new();
 /// Whether the suite asks for reduced motion.
 static REDUCED_MOTION: OnceLock<bool> = OnceLock::new();
 
+/// The window the suite asks for.
+static WINDOW_SIZE: OnceLock<(u32, u32)> = OnceLock::new();
+
 /// Which browser this run drives, decided once for the same reason.
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
@@ -72,6 +75,11 @@ pub(crate) fn staged() -> bool {
 /// Whether the suite asks for reduced motion where `E2E_MOTION` says nothing.
 pub(crate) fn reduced_motion() -> bool {
     REDUCED_MOTION.get().copied().unwrap_or(false)
+}
+
+/// The window every test starts with.
+pub(crate) fn window_size() -> (u32, u32) {
+    WINDOW_SIZE.get().copied().unwrap_or(crate::WINDOW)
 }
 
 /// Whether this run reports each test's timings, as `--timings` and
@@ -464,6 +472,7 @@ impl<F: Fixture> Suite<F> {
         ));
         _ = STAGED.set(self.config.staged && !options.fresh_pages);
         _ = REDUCED_MOTION.set(self.config.reduced_motion);
+        _ = WINDOW_SIZE.set(self.config.window_size);
         _ = TIMINGS.set(switch_from(
             options.timings,
             std::env::var_os("E2E_TIMINGS").as_deref(),

@@ -376,6 +376,7 @@ pub struct Config {
     pub(crate) sessions: String,
     pub(crate) staged: bool,
     pub(crate) timeout: Option<u16>,
+    pub(crate) window_size: (u32, u32),
 }
 
 impl Default for Config {
@@ -389,6 +390,7 @@ impl Default for Config {
             sessions: String::from("e2e-sessions"),
             staged: false,
             timeout: None,
+            window_size: WINDOW,
         }
     }
 }
@@ -507,6 +509,18 @@ impl Config {
     /// zero waits for ever. Without this it is 30.
     pub fn timeout(mut self, seconds: u16) -> Self {
         self.timeout = Some(seconds);
+        self
+    }
+
+    /// How large the window is as a test starts, in pixels, and that of a tab or
+    /// window it opens. Without this it is 1600 by 1000.
+    ///
+    /// Sizing a window lays its page out anew, which in Firefox can take a few
+    /// tenths of a second. So name the size most tests want here rather than in
+    /// each of them with [`TestDriver::set_window_size`], which costs next to
+    /// nothing where the window has that size already.
+    pub fn window_size(mut self, width: u32, height: u32) -> Self {
+        self.window_size = (width, height);
         self
     }
 }
