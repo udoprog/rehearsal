@@ -11,7 +11,7 @@ documentation = "https://docs.rs/rehearsal"
 readme = "README.md"
 repository = "https://github.com/udoprog/rehearsal"
 license = "MIT OR Apache-2.0"
-keywords = ["browser", "e2e", "testing", "webdriver", "wasm"]
+keywords = ["browser", "e2e", "testing", "wasm", "webdriver"]
 categories = ["development-tools::testing", "wasm", "web-programming"]
 
 [dependencies]
