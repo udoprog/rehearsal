@@ -13,14 +13,13 @@ impl TestDriver {
     /// than a handle per row.
     pub async fn rendered_texts(&self, selector: &str) -> Result<Vec<String>> {
         let read = self
-            .inner
-            .execute(
+            .read(
                 "return Array.from(document.querySelectorAll(arguments[0])) \
                  .map(n => n.innerText)",
                 vec![serde_json::json!(selector)],
             )
             .await?;
-        let rows = read.json().as_array().context("rendered text array")?;
+        let rows = read.as_array().context("rendered text array")?;
 
         rows.iter()
             .map(|row| row.as_str().context("rendered text").map(str::to_owned))
@@ -33,23 +32,18 @@ impl TestDriver {
     /// and the second one throws.
     pub async fn find_all_attrs(&self, selector: &str, attr: &str) -> Result<Vec<String>> {
         let read = self
-            .inner
-            .execute(
+            .read(
                 "return Array.from(document.querySelectorAll(arguments[0])) \
                  .map(n => n.getAttribute(arguments[1]) ?? '')",
                 vec![serde_json::json!(selector), serde_json::json!(attr)],
             )
             .await?;
 
-        Ok(read
-            .json()
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| row.as_str().unwrap_or_default().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default())
+        let rows = read.as_array().context("a list of attributes")?;
+
+        rows.iter()
+            .map(|row| row.as_str().context("an attribute").map(str::to_owned))
+            .collect()
     }
 
     /// **Where every match sits down the page, with the attribute that names
@@ -67,13 +61,11 @@ impl TestDriver {
              n.getBoundingClientRect().top, n.getBoundingClientRect().height])";
 
         let read = self
-            .inner
-            .execute(
+            .read(
                 script,
                 vec![serde_json::json!(selector), serde_json::json!(attr)],
             )
             .await?;
-        let read = read.json();
 
         let rows = read.as_array().context("a list of bands")?;
         let mut bands = Vec::with_capacity(rows.len());

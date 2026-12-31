@@ -364,13 +364,15 @@ impl TestElement {
 
         let script = "return getComputedStyle(arguments[0]).getPropertyValue(arguments[1]);";
 
-        let value = self
-            .inner
-            .handle()
-            .execute(script, vec![self.inner.to_json()?, serde_json::json!(name)])
-            .await?;
+        let value = crate::finding::read(
+            self.inner.handle(),
+            script,
+            vec![self.inner.to_json()?, serde_json::json!(name)],
+        )
+        .await?;
 
-        Ok(value.json().as_str().unwrap_or_default().to_string())
+        let value = value.as_str().context("a computed style")?;
+        Ok(value.to_owned())
     }
 
     /// **Whether the element has more to show sideways than it has room for**:
@@ -382,14 +384,10 @@ impl TestElement {
 
         let script = "return arguments[0].scrollWidth > arguments[0].clientWidth + 1;";
 
-        let value = self
-            .inner
-            .handle()
-            .execute(script, vec![self.inner.to_json()?])
-            .await?;
+        let value =
+            crate::finding::read(self.inner.handle(), script, vec![self.inner.to_json()?]).await?;
 
         value
-            .json()
             .as_bool()
             .context("whether the element clips its content")
     }

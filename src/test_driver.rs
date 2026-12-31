@@ -140,6 +140,11 @@ impl TestDriver {
         self.load_timeout
     }
 
+    /// [`finding::read`](crate::finding::read) of the page this driver is on.
+    async fn read(&self, script: &str, args: Vec<serde_json::Value>) -> Result<serde_json::Value> {
+        crate::finding::read(self.inner.handle(), script, args).await
+    }
+
     /// **Run `function`, a JavaScript function's source, to change what the
     /// page's own scripts see**, called with `args`.
     ///

@@ -5,6 +5,16 @@ use anyhow::{Context, Result};
 use super::finite;
 use crate::{TestDriver, TestElement};
 
+/// The lines a script answered with.
+fn lines(found: &serde_json::Value) -> Result<Vec<String>> {
+    let found = found.as_array().context("a list of lines")?;
+
+    found
+        .iter()
+        .map(|line| line.as_str().context("a line").map(str::to_owned))
+        .collect()
+}
+
 impl TestDriver {
     /// **Force one inline CSS property on an element**, the same lever a
     /// hand-typed `style=""` pulls, for a size no real window is narrow
@@ -76,18 +86,9 @@ impl TestDriver {
              } \
              return out;";
 
-        let found = self
-            .inner
-            .execute(script, vec![element.inner.to_json()?])
-            .await?;
+        let found = self.read(script, vec![element.inner.to_json()?]).await?;
 
-        Ok(found
-            .json()
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|line| line.as_str().map(str::to_owned))
-            .collect())
+        lines(&found)
     }
 
     /// **How many pixels the document is wider than the window**, zero when
@@ -98,15 +99,14 @@ impl TestDriver {
         tracing::trace!("Measuring how far the page overflows the window sideways");
 
         let over = self
-            .inner
-            .execute(
+            .read(
                 "const root = document.documentElement; \
                  return Math.max(0, root.scrollWidth - root.clientWidth);",
                 Vec::new(),
             )
             .await?;
 
-        let over = over.json().as_u64().context("how far the page overflows")?;
+        let over = over.as_u64().context("how far the page overflows")?;
         Ok(u32::try_from(over)?)
     }
 
@@ -147,20 +147,13 @@ impl TestDriver {
              return out;";
 
         let found = self
-            .inner
-            .execute(
+            .read(
                 script,
                 vec![element.inner.to_json()?, serde_json::json!(marks), floor],
             )
             .await?;
 
-        Ok(found
-            .json()
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|line| line.as_str().map(str::to_owned))
-            .collect())
+        lines(&found)
     }
 
     /// **What the browser settled on, rather than what a rule says**, for one
@@ -178,8 +171,7 @@ impl TestDriver {
              .getPropertyValue(arguments[2]);";
 
         let value = self
-            .inner
-            .execute(
+            .read(
                 script,
                 vec![
                     element.inner.to_json()?,
@@ -189,7 +181,8 @@ impl TestDriver {
             )
             .await?;
 
-        Ok(value.json().as_str().unwrap_or_default().trim().to_string())
+        let value = value.as_str().context("what a property computed to")?;
+        Ok(value.trim().to_owned())
     }
 
     /// Whether the page matches `prefers-reduced-motion: reduce`.
@@ -203,16 +196,12 @@ impl TestDriver {
     /// [`Config::reduced_motion`]: crate::Config::reduced_motion
     pub async fn reduced_motion(&self) -> Result<bool> {
         let value = self
-            .inner
-            .execute(
+            .read(
                 "return matchMedia('(prefers-reduced-motion: reduce)').matches;",
                 Vec::new(),
             )
             .await?;
-        let reduced = value
-            .json()
-            .as_bool()
-            .context("reduced-motion media query")?;
+        let reduced = value.as_bool().context("reduced-motion media query")?;
         if let Ok(requested) = std::env::var("E2E_MOTION") {
             anyhow::ensure!(
                 reduced == (requested == "reduce"),
@@ -244,14 +233,14 @@ impl TestDriver {
     /// Read a computed color's alpha through the browser's color parser so both
     /// legacy rgba() and CSS Color 4 serialization describe the same measurement.
     pub async fn color_alpha(&self, element: &TestElement, property: &str) -> Result<f64> {
-        let value = self.inner.execute(
+        let value = self.read(
             "const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1; \
              const context = canvas.getContext('2d'); context.fillStyle = 'transparent'; \
              context.fillStyle = getComputedStyle(arguments[0]).getPropertyValue(arguments[1]); \
              context.fillRect(0, 0, 1, 1); return context.getImageData(0, 0, 1, 1).data[3] / 255;",
             vec![element.inner.to_json()?, serde_json::json!(property)],
         ).await?;
-        value.json().as_f64().context("computed color alpha")
+        value.as_f64().context("computed color alpha")
     }
 
     /// **Which way a computed colour moves what is painted under it.** The
@@ -271,7 +260,7 @@ impl TestDriver {
     /// as the colour that is seen rather than as whatever the property happens
     /// to serialize to.
     pub async fn painted(&self, element: &TestElement, property: &str) -> Result<[f64; 3]> {
-        let value = self.inner.execute(
+        let value = self.read(
             "const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1; \
              const context = canvas.getContext('2d'); \
              context.fillStyle = '#808080'; context.fillRect(0, 0, 1, 1); \
@@ -283,8 +272,7 @@ impl TestDriver {
             vec![element.inner.to_json()?, serde_json::json!(property)],
         ).await?;
 
-        let read = value.json();
-        let read = read.as_array().context("what a computed colour paints")?;
+        let read = value.as_array().context("what a computed colour paints")?;
 
         let mut rgb = [0.0; 3];
 

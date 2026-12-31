@@ -55,15 +55,13 @@ impl TestDriver {
              return out;";
 
         let value = self
-            .inner
-            .execute(
+            .read(
                 script,
                 vec![canvas.inner.to_json()?, serde_json::json!(columns)],
             )
             .await?;
 
-        let read = value.json();
-        let read = read.as_array().context("canvas column scan")?;
+        let read = value.as_array().context("canvas column scan")?;
         let mut out = Vec::with_capacity(read.len());
 
         for row in read {
@@ -87,12 +85,8 @@ impl TestDriver {
         let script = "const c = arguments[0]; const r = c.getBoundingClientRect(); \
              return [c.width, c.height, r.width, r.height, window.devicePixelRatio];";
 
-        let value = self
-            .inner
-            .execute(script, vec![canvas.inner.to_json()?])
-            .await?;
-        let read = value.json();
-        let read = read.as_array().context("canvas size read")?;
+        let value = self.read(script, vec![canvas.inner.to_json()?]).await?;
+        let read = value.as_array().context("canvas size read")?;
         let field = |at: usize, name: &str| {
             read.get(at)
                 .and_then(serde_json::Value::as_f64)
@@ -141,10 +135,9 @@ impl TestDriver {
              return true;";
 
         let value = self
-            .inner
-            .execute(script, vec![serde_json::json!(selector), x, y])
+            .read(script, vec![serde_json::json!(selector), x, y])
             .await?;
 
-        Ok(value.json().as_bool().unwrap_or_default())
+        value.as_bool().context("whether a point is drawn inside")
     }
 }

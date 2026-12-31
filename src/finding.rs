@@ -8,7 +8,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use serde_json::Value;
 use thirtyfour::prelude::*;
 use thirtyfour::session::handle::SessionHandle;
 use tokio::time::{Duration, Instant};
@@ -73,6 +74,46 @@ pub(crate) fn is_stale(error: &anyhow::Error) -> bool {
     })
 }
 
+/// **A read that met no page to read**: the document had no body yet, or was
+/// replaced by another while it was read.
+#[derive(Debug)]
+struct NoPage;
+
+impl fmt::Display for NoPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "there was no page to read: its document had no body yet, \
+             or was replaced while it was read",
+        )
+    }
+}
+
+impl std::error::Error for NoPage {}
+
+fn is_no_page(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<NoPage>().is_some()
+}
+
+/// **What `script` answers about the page**, which must never be `null`, or a
+/// [`NoPage`] error, which [`poll`] looks again after.
+///
+/// geckodriver answers `null` for a script whose document was replaced under
+/// it, as happens in a window opened with `noopener` when its first, blank
+/// document makes way for the page. A document still loading that has no body
+/// yet would read as an empty page, so it answers `null` too.
+pub(crate) async fn read(
+    page: &Arc<SessionHandle>,
+    script: &str,
+    args: Vec<Value>,
+) -> Result<Value> {
+    let script =
+        format!("if (!document.body && document.readyState === 'loading') return null; {script}");
+
+    let answer = page.execute(script, args).await?.json().clone();
+    ensure!(!answer.is_null(), NoPage);
+    Ok(answer)
+}
+
 /// Whether `error` is, or was caused by, WebDriver saying a click was
 /// intercepted: another element, such as a sticky bar, is on top of the point
 /// the click would land on.
@@ -115,7 +156,8 @@ fn said(
 /// **An attempt that met a stale element has not answered yet**, rather than
 /// failed: the page redrew between the attempt finding an element and reading
 /// it, and the next attempt finds it afresh. Should the poll run out of time,
-/// the last such error is attached to the timeout, since it may be why.
+/// the last such error is attached to the timeout, since it may be why. The
+/// same goes for an attempt that met no page to [`read`].
 pub(crate) async fn poll<T>(
     page: Option<&Arc<SessionHandle>>,
     timeout: Duration,
@@ -126,7 +168,7 @@ pub(crate) async fn poll<T>(
     let deadline = own.into_iter().chain(outer_deadline()).min();
     let passed = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
 
-    let mut stale = None;
+    let mut unanswered = None;
     let mut sleeps = Sleeps::new(page);
     // Only `--timings` reads these, so a run without it formats nothing.
     let began = crate::timings::active().then(Instant::now);
@@ -144,7 +186,10 @@ pub(crate) async fn poll<T>(
                     Ok(None) => {}
                     Err(error) if error.downcast_ref::<OutOfTime>().is_some() && passed() => {}
                     Err(error) if is_stale(&error) => {
-                        stale = Some(error);
+                        unanswered = Some(error.context("last attempt met a stale element"));
+                    }
+                    Err(error) if is_no_page(&error) => {
+                        unanswered = Some(error.context("last attempt met no page"));
                     }
                     Err(error) => return Err(error),
                 }
@@ -175,10 +220,8 @@ pub(crate) async fn poll<T>(
 
             let error = anyhow::Error::from(OutOfTime(said));
 
-            Err(match stale {
-                Some(stale) => {
-                    error.context(format!("last attempt met a stale element: {stale:#}"))
-                }
+            Err(match unanswered {
+                Some(unanswered) => error.context(format!("{unanswered:#}")),
                 None => error,
             })
         }
@@ -661,7 +704,7 @@ mod tests {
     use thirtyfour::error::{WebDriverError, WebDriverErrorInfo, WebDriverErrorInner};
     use tokio::time::{self, Duration, Instant};
 
-    use super::{OutOfTime, bounded, is_intercepted, is_stale, poll};
+    use super::{NoPage, OutOfTime, bounded, is_intercepted, is_stale, poll};
 
     /// A lookup that takes `takes` to answer, bounded as `find_all_within`
     /// bounds one.
@@ -837,6 +880,46 @@ mod tests {
         let said = format!("{error:#}");
         assert!(
             said.starts_with("last attempt met a stale element: reading the row: "),
+            "{said}"
+        );
+        assert!(said.ends_with(": the poll timed out"), "{said}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_is_not_there_is_looked_for_again() -> Result<()> {
+        let mut attempts = 0;
+
+        let found = poll(None, Duration::from_secs(1), waited, async || {
+            attempts += 1;
+
+            if attempts < 3 {
+                return Err(anyhow!(NoPage).context("reading the rows"));
+            }
+
+            Ok(Some(attempts))
+        })
+        .await?;
+
+        assert_eq!(found, 3);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_that_only_met_no_page_says_so_when_it_gives_up() -> Result<()> {
+        let result = poll(None, Duration::from_millis(300), waited, async || {
+            Err::<Option<()>, _>(anyhow!(NoPage).context("reading the rows"))
+        })
+        .await;
+
+        let Err(error) = result else {
+            bail!("a poll that never met a page answered");
+        };
+
+        assert!(error.downcast_ref::<OutOfTime>().is_some());
+        let said = format!("{error:#}");
+        assert!(
+            said.starts_with("last attempt met no page: reading the rows: there was no page"),
             "{said}"
         );
         assert!(said.ends_with(": the poll timed out"), "{said}");

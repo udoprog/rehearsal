@@ -231,6 +231,19 @@ impl Fixture for Pages {
                         return;
                     }
 
+                    let path = match path.strip_prefix(waits::HELD) {
+                        Some(name) => {
+                            tokio::time::sleep(waits::HELD_FOR).await;
+                            name
+                        }
+                        None => path,
+                    };
+
+                    let (path, late) = match path.strip_prefix(waits::LATE) {
+                        Some(name) => (name, true),
+                        None => (path, false),
+                    };
+
                     let (status, kind, headers, body) = respond(path);
 
                     let response = format!(
@@ -240,7 +253,15 @@ impl Fixture for Pages {
                         body.len()
                     );
 
-                    let _ = stream.write_all(response.as_bytes()).await;
+                    let mut rest = response.as_str();
+
+                    if late && let Some((head, _)) = rest.split_once("<body>") {
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        tokio::time::sleep(waits::LATE_BY).await;
+                        rest = rest.strip_prefix(head).unwrap_or(rest);
+                    }
+
+                    let _ = stream.write_all(rest.as_bytes()).await;
                 });
             }
         });
@@ -336,6 +357,8 @@ mod suite {
             a_wait_does_without_the_timers_of_the_page,
             a_wait_leaves_a_dialog_open,
             a_wait_goes_on_where_the_page_is_gone,
+            a_wait_reads_a_window_that_is_still_loading,
+            a_page_without_a_body_yet_is_not_an_empty_one,
         },
         finding::{
             find_one_by_answers_the_one_match,

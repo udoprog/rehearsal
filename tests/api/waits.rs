@@ -2,10 +2,12 @@
 //! `wait_text_contains`, `wait_count`, `wait_count_from`, `count`,
 //! `with_one`, and the timeouts they wait against.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use rehearsal::prelude::*;
+use thirtyfour::WindowHandle;
 use tokio::time;
 
 use crate::{BRIEF, Page, Pages};
@@ -51,6 +53,16 @@ document.querySelector("[data-test=replace]").addEventListener("click", () => {
 });
 "##,
 };
+
+/// Ahead of a page's name, serves it with its body [`LATE_BY`] after its head.
+pub const LATE: &str = "/late";
+
+pub const LATE_BY: Duration = Duration::from_millis(150);
+
+/// Ahead of a page's name, serves it [`HELD_FOR`] after it was asked for.
+pub const HELD: &str = "/held";
+
+pub const HELD_FOR: Duration = Duration::from_millis(15);
 
 pub async fn wait_until_polls_until_the_condition_holds(
     driver: &mut TestDriver,
@@ -720,6 +732,120 @@ pub async fn a_wait_goes_on_where_the_page_is_gone(
     ensure!(
         took >= rehearsal::POLL_INTERVAL * 4,
         "five looks at a closed tab took {took:?}"
+    );
+    Ok(())
+}
+
+/// Open `path` from the page as a link with `rel="noopener"` does, and switch to
+/// its window as soon as there is one, answering with the window it was opened
+/// from.
+async fn open_apart(driver: &TestDriver, pages: &Pages, path: &str) -> Result<WindowHandle> {
+    let web = driver.webdriver();
+    let first = web.window().await?;
+    let known = web.windows().await?;
+    let url = pages.address(path);
+    crate::eval(
+        driver,
+        &format!("window.open({url:?}, '_blank', 'noopener');"),
+    )
+    .await?;
+
+    let opened = RefCell::new(None);
+    driver
+        .wait_until("the window to open", async || {
+            let mut windows = web.windows().await?.into_iter();
+            let found = windows.find(|window| !known.contains(window));
+            let any = found.is_some();
+            opened.replace(found);
+            Ok(any)
+        })
+        .await?;
+
+    let opened = opened.take().context("the window that opened")?;
+    web.switch_to_window(opened).await?;
+    Ok(first)
+}
+
+/// Firefox loses a script, and answers `null` for it, where the window's first,
+/// blank document makes way for the page. That is a matter of timing, met by
+/// most windows but not by all, so several are opened, and each look reads
+/// again and again until the page is there or a read fails.
+pub async fn a_wait_reads_a_window_that_is_still_loading(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let held = format!("{}/{}", HELD.trim_start_matches('/'), PAGE.name);
+
+    for window in 0..9 {
+        let first = open_apart(driver, pages, &held).await?;
+
+        driver
+            .wait_until("the page in the new window", async || {
+                for _ in 0..100 {
+                    let there = match window % 3 {
+                        0 => driver.rendered_texts("[data-test=items] li").await? == ["one"],
+                        1 => {
+                            let names = driver.find_all_attrs("[data-test=add]", "data-test");
+                            names.await? == ["add"]
+                        }
+                        _ => driver.bands("[data-test=add]", "data-test").await?.len() == 1,
+                    };
+
+                    if there {
+                        return Ok(true);
+                    }
+                }
+
+                Ok(false)
+            })
+            .await
+            .with_context(|| format!("window {window}"))?;
+
+        driver.webdriver().close_window().await?;
+        driver.webdriver().switch_to_window(first).await?;
+    }
+
+    Ok(())
+}
+
+/// chromedriver answers nothing until the page has loaded, so only Firefox is
+/// sure to see one without a body.
+pub async fn a_page_without_a_body_yet_is_not_an_empty_one(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+
+    let firefox = crate::eval(driver, "return navigator.userAgent.includes('Firefox');").await?;
+    let late = format!("{}/{}", LATE.trim_start_matches('/'), PAGE.name);
+    let first = open_apart(driver, pages, &late).await?;
+
+    let refused = Cell::new(0);
+    driver
+        .wait_until("the late body", async || {
+            match driver.rendered_texts("body").await {
+                Ok(texts) => {
+                    ensure!(!texts.is_empty(), "a page without a body read as empty");
+                    Ok(texts.iter().any(|text| text.contains("one")))
+                }
+                Err(error) => {
+                    let said = format!("{error:#}");
+                    ensure!(said.contains("no body yet"), "{said}");
+                    refused.set(refused.get() + 1);
+                    Ok(false)
+                }
+            }
+        })
+        .await?;
+
+    driver.webdriver().close_window().await?;
+    driver.webdriver().switch_to_window(first).await?;
+
+    ensure!(
+        firefox != true || refused.get() > 0,
+        "the page was never seen without its body"
     );
     Ok(())
 }
