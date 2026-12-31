@@ -402,6 +402,11 @@ macro_rules! common {
         }
 
         /// Find the text contents of all nodes match the given [`By`].
+        ///
+        /// This reads once, and text under an element with opacity 0, as while a
+        /// dialog fades in, reads as `""`: wait for it with [`Self::wait_texts`]
+        /// or [`Self::wait_until`], or see
+        /// [`Config::reduced_motion`](crate::Config::reduced_motion).
         #[inline]
         pub async fn find_all_texts(&self, by: impl IntoBy) -> Result<Vec<String>> {
             let mut texts = Vec::new();

@@ -39,6 +39,9 @@ impl TestElement {
     }
 
     /// Click the element.
+    ///
+    /// Returns as soon as the click is done, not once what it opened has come to
+    /// rest.
     pub async fn click(&self) -> Result<()> {
         tracing::trace!("Clicking element");
         self.inner.click().await?;
@@ -232,6 +235,13 @@ impl TestElement {
     }
 
     /// Get the text contents for this element.
+    ///
+    /// Text under an element with opacity 0, as while a dialog fades in, reads
+    /// as `""`: wait for it with [`TestDriver::wait_text`], or see
+    /// [`Config::reduced_motion`].
+    ///
+    /// [`TestDriver::wait_text`]: crate::TestDriver::wait_text
+    /// [`Config::reduced_motion`]: crate::Config::reduced_motion
     pub async fn text(&self) -> Result<String> {
         tracing::trace!("Getting element text");
         Ok(self.inner.text().await?)

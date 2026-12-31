@@ -122,6 +122,9 @@ impl TestDriver {
     /// Press the `index`th element matching `by`, re-finding it if the page
     /// moves underneath.
     ///
+    /// Like [`TestElement::click`], it returns once the press lands, not once
+    /// what it opened has come to rest.
+    ///
     /// Giving up says why the last press did not land, such as another
     /// element covering this one, under the timeout.
     pub async fn press_nth(&self, by: impl IntoBy, index: usize) -> Result<()> {
