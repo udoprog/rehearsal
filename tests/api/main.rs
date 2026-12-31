@@ -512,6 +512,7 @@ mod suite {
         },
         marks::{
             page_kept_tells_client_side_navigation_from_reload,
+            a_wait_for_the_mark_to_go_ends_once_the_page_is_loaded_again,
             kept_marked_counts_elements_a_render_kept,
             mark_and_kept_marked_look_again_after_a_stale_element,
             mark_takes_any_by,

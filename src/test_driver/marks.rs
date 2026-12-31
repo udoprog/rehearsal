@@ -44,16 +44,13 @@ impl TestDriver {
     /// has been loaded again, and `false` where it was never marked.
     pub async fn page_kept(&self) -> Result<bool> {
         let kept = self
-            .inner
-            .execute(
+            .read(
                 "return window[arguments[0]] !== undefined;",
                 vec![serde_json::json!(PAGE_MARK)],
             )
             .await?;
 
-        kept.json()
-            .as_bool()
-            .context("whether the page kept its mark")
+        kept.as_bool().context("whether the page kept its mark")
     }
 
     /// **Mark every element `by` matches right now**, and say how many that
@@ -118,8 +115,7 @@ impl TestDriver {
                 let elements = self.find_all(by.clone()).await?;
 
                 let kept = self
-                    .inner
-                    .execute(
+                    .read(
                         "const [elements, mark, name] = arguments; \
                          const marks = window[name]; \
                          return marks ? elements.filter(el => el[mark] === marks).length : 0;",
@@ -132,7 +128,6 @@ impl TestDriver {
                     .await?;
 
                 let kept = kept
-                    .json()
                     .as_u64()
                     .context("how many marked elements were kept")?;
                 Ok(Some(usize::try_from(kept)?))

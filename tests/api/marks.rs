@@ -6,7 +6,7 @@ use std::time::Instant;
 use anyhow::Error;
 use rehearsal::prelude::*;
 
-use crate::{BRIEF, Page, Pages, eval, logged};
+use crate::{BRIEF, Page, Pages, eval, logged, waits};
 
 pub const PAGE: Page = Page {
     name: "marks",
@@ -56,6 +56,37 @@ pub async fn page_kept_tells_client_side_navigation_from_reload(
 
     driver.reload().await?;
     ensure!(!driver.page_kept().await?, "a reload kept the mark");
+    Ok(())
+}
+
+/// The page comes back with its body late, and is not taken for loaded before
+/// there is one to look at.
+pub async fn a_wait_for_the_mark_to_go_ends_once_the_page_is_loaded_again(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    pages.open(driver, &PAGE).await?;
+    driver.mark_page().await?;
+
+    let late = pages.address(&format!(
+        "{}/{}",
+        waits::LATE.trim_start_matches('/'),
+        PAGE.name
+    ));
+    eval(
+        driver,
+        &format!("setTimeout(() => location.assign({late:?}), 50);"),
+    )
+    .await?;
+
+    driver
+        .wait_until("the page to be loaded again", async || {
+            Ok(!driver.page_kept().await?)
+        })
+        .await?;
+
+    let body = eval(driver, "return document.body !== null;").await?;
+    ensure!(body == true, "the wait ended on a page without a body");
     Ok(())
 }
 
