@@ -686,7 +686,7 @@ impl Browser {
             // Preparing the browser may have taken it to another page, which is
             // the suite's own choice and nothing to say of.
             Ok(Shown::NoStage) => {
-                phase(Phase::Goto, self.driver.inner.goto(at.as_str())).await?;
+                self.goto(at.as_str()).await?;
             }
             Ok(Shown::Late) => {
                 self.loads_afresh(&["a page that did not show the application again in time"]);
@@ -757,8 +757,23 @@ impl Browser {
         self.forget_log();
         phase(Phase::FixturePrepare, fixture.prepare(&mut self.driver)).await?;
         let url = self.driver.address(&fixture.url());
-        phase(Phase::Goto, self.driver.inner.goto(&url)).await?;
-        Ok(())
+        self.goto(&url).await
+    }
+
+    /// Load the fixture's page from `url`. Where that fails, as when the page is
+    /// never done loading, an error status it was answered with is named.
+    async fn goto(&self, url: &str) -> Result<()> {
+        let Err(error) = phase(Phase::Goto, self.driver.inner.goto(url)).await else {
+            return Ok(());
+        };
+
+        let refusal = time::timeout(REFUSAL_TIMEOUT, self.driver.refusal()).await;
+        let error = anyhow::Error::from(error);
+
+        Err(match refusal {
+            Ok(Some(refusal)) => error.context(refusal),
+            _ => error,
+        })
     }
 
     /// Ready a browser whose fixture was recycled, keeping the current tab and
@@ -872,6 +887,9 @@ const ABANDON_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long readying the page of the last test for the next may take. A page in
 /// a script that does not end holds up the first command to it.
 const KEEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a page that failed to load has to say what it was answered with.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the next dialog of a page that opens them by itself is looked for,
 /// once a command to it has failed.
@@ -3446,6 +3464,149 @@ mod browser_tests {
         }
 
         Ok(())
+    }
+
+    /// A server that answers `status` with `body`, where it `guards` only to
+    /// what names another port than its own in `Host`.
+    struct Refusing {
+        url: String,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Refusal {
+        status: &'static str,
+        body: &'static str,
+        guards: bool,
+    }
+
+    const APP: &str = "<!doctype html><body data-page='app'>app</body>";
+
+    impl Fixture for Refusing {
+        type Setup = Refusal;
+
+        async fn start(refusal: Refusal) -> Result<Self> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let own = listener.local_addr()?.to_string();
+            let url = format!("http://{own}/");
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let own = own.clone();
+
+                    tokio::spawn(async move {
+                        let mut request = [0; 8192];
+                        let Ok(n @ 1..) = stream.read(&mut request).await else {
+                            return;
+                        };
+                        let request = String::from_utf8_lossy(&request[..n]).to_lowercase();
+                        let expected = request.contains(&format!("\r\nhost: {own}\r\n"));
+                        let (status, body) = match refusal.guards && expected {
+                            true => ("200 OK", APP),
+                            false => (refusal.status, refusal.body),
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: text/html\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        _ = stream.write_all(answer.as_bytes()).await;
+                    });
+                }
+            });
+
+            Ok(Self { url, server })
+        }
+
+        fn url(&self) -> String {
+            self.url.clone()
+        }
+
+        async fn quit(self) -> Result<()> {
+            self.server.abort();
+            Ok(())
+        }
+    }
+
+    /// How a test waiting for the application of a [`Refusing`] server went, and
+    /// the address its page was to come from.
+    async fn wait_for_app(staged: bool, refusal: Refusal) -> Result<(Result<()>, String)> {
+        let mut browser = match staged {
+            true => open_staged().await?,
+            false => open().await?,
+        };
+        browser.driver.load_timeout = tokio::time::Duration::from_millis(500);
+
+        let ran = run_one::<Refusing>(
+            &mut browser,
+            None,
+            |driver, _| Box::pin(async move { driver.wait_page("app").await }),
+            refusal,
+            None,
+        )
+        .await;
+
+        let through = browser.driver.forward.as_ref();
+        let at = through.map(|forward| forward.base().to_string());
+        close(browser, Ok(())).await?;
+        Ok((ran.result, at.unwrap_or_default()))
+    }
+
+    const HINT: &str = "another port in `Host`";
+
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_staged_page_refused_for_its_port_is_reported_as_such() -> Result<()> {
+        // A browser may show a page of its own for an answer without a body.
+        for body in ["<p>forbidden</p>", ""] {
+            let refusal = Refusal {
+                status: "403 Forbidden",
+                body,
+                guards: true,
+            };
+
+            let (result, at) = wait_for_app(true, refusal).await?;
+            let report = format!("{:#}", result.err().context("it passed")?);
+            ensure!(!at.is_empty(), "the page has no address of its own");
+            ensure_in_order(&report, &[&at, "was answered with status 403", HINT])?;
+
+            let (result, _) = wait_for_app(false, refusal).await?;
+            result.context("the server refused its own port")?;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_answered_with_an_error_is_reported_without_a_stage() -> Result<()> {
+        let refusal = Refusal {
+            status: "403 Forbidden",
+            body: "<p>forbidden</p>",
+            guards: false,
+        };
+
+        let (result, _) = wait_for_app(false, refusal).await?;
+        let report = format!("{:#}", result.err().context("it passed")?);
+        ensure!(report.contains("was answered with status 403"), "{report}");
+        ensure!(!report.contains(HINT), "{report}");
+        Ok(())
+    }
+
+    /// An application may answer an address it does not know with itself.
+    #[tokio::test]
+    #[ignore = "requires a real WebDriver"]
+    async fn a_page_answered_with_an_error_that_starts_the_application_passes() -> Result<()> {
+        let refusal = Refusal {
+            status: "404 Not Found",
+            body: APP,
+            guards: false,
+        };
+
+        let (result, _) = wait_for_app(true, refusal).await?;
+        result
     }
 
     /// An error a page writes at the very end of one test, which passes, is not

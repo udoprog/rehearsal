@@ -34,7 +34,9 @@ fn root() -> Html {
 ```
 
 Then have the suite use it, with [`Config::staged`] in the fixture's
-configuration.
+configuration. The page then comes through another port than the server's, so
+a server that checks the port in `Host` or `Origin` has to accept any on a
+loopback address in its tests.
 
 Where no test drives the browser, a [`Stage`] only shows its children.
 

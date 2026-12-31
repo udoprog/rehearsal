@@ -468,6 +468,11 @@ impl Config {
     /// to the page. A fixture that is not plain HTTP on this machine has its
     /// pages loaded from where it is.
     ///
+    /// The server is sent the requests as the browser made them, so **`Host` and
+    /// `Origin` name the port of that address and not the server's own**. A
+    /// server that checks them, against DNS rebinding for one, has to accept a
+    /// loopback address on any port in its tests, or it refuses every page.
+    ///
     /// [`TestDriver::in_frame`] sizes the page where it is, where the browser
     /// can, instead of opening it again in a frame.
     ///

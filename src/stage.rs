@@ -447,6 +447,11 @@ impl Forward {
         Some(through)
     }
 
+    #[cfg(test)]
+    pub(crate) fn base(&self) -> &Url {
+        &self.base
+    }
+
     /// Whether `url` is at this address.
     pub(crate) fn is_at(&self, url: &Url) -> bool {
         url.origin() == self.base.origin()

@@ -62,10 +62,11 @@ impl TestDriver {
     /// What a page that did not become what was asked for has to say for
     /// itself, as a sentence to hang off a timeout: whether anything is
     /// mounted, what `data-page` the body carries, what it threw, and how the
-    /// document and its bundle loaded.
+    /// document and its bundle loaded, with the status of a document answered
+    /// with an error.
     pub async fn what_the_page_says(&self) -> Result<String> {
         let script = "const b = document.body; \
-             if (!b) { return 'and the document has no body at all'; } \
+             if (!b) { return '; the document has no body at all'; } \
              const page = b.getAttribute('data-page'); \
              const threw = b.getAttribute('data-threw'); \
              const mounted = b.children.length; \
@@ -90,7 +91,42 @@ impl TestDriver {
              return out;";
 
         let told = self.inner.execute(script, Vec::new()).await?;
-        Ok(told.json().as_str().unwrap_or_default().to_owned())
+        let told = told.json().as_str().unwrap_or_default();
+
+        Ok(match self.refusal().await {
+            Some(refusal) => format!("; {refusal}{told}"),
+            None => told.to_owned(),
+        })
+    }
+
+    /// The error status the page's document was answered with, and from where,
+    /// in words to go with a failure. An application may well start from such an
+    /// answer, so it is no failure of its own.
+    pub(crate) async fn refusal(&self) -> Option<String> {
+        let script = "const nav = performance.getEntriesByType('navigation')[0]; \
+             return nav ? [nav.responseStatus, nav.name] : null;";
+
+        let answered = self.inner.execute(script, Vec::new()).await.ok()?;
+        let status = answered.json().get(0)?.as_u64()?;
+        let url = answered.json().get(1)?.as_str()?;
+
+        if status < 400 {
+            return None;
+        }
+
+        let mut refusal = format!("{url} was answered with status {status}");
+
+        if status < 500
+            && let Some(forward) = &self.forward
+            && url.parse().is_ok_and(|url| forward.is_at(&url))
+        {
+            refusal.push_str(
+                " (the suite is staged, so the server sees another port in `Host` than its own: \
+                 see `Config::staged`)",
+            );
+        }
+
+        Some(refusal)
     }
 
     /// Wait for the body to carry `data-page` = `page`, then watch the page
