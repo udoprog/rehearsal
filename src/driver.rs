@@ -257,6 +257,10 @@ impl Drop for OwnedProcess {
 const CHROME_MOUSE: &str = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,\
      primaryPointerType=4,availablePointerTypes=4";
 
+/// How many history entries Firefox is told to keep for a tab, in place of 50.
+/// Resetting a page takes as long with 1000 of them as with 10.
+const FIREFOX_HISTORY: u32 = 1000;
+
 /// A browser this suite knows how to drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
@@ -361,6 +365,15 @@ impl Engine {
         self.with_preferences(headed, forced_dark()?, motion, forced_scale()?)
     }
 
+    /// How many history entries a tab keeps before the oldest is dropped. Chrome
+    /// has no setting for it.
+    pub(crate) fn history_entries(self) -> u64 {
+        match self {
+            Engine::Firefox => FIREFOX_HISTORY.into(),
+            Engine::Chrome => 50,
+        }
+    }
+
     fn with_preferences(
         self,
         headed: bool,
@@ -387,6 +400,7 @@ impl Engine {
                 // same address ended abnormally, as it often does when a page
                 // is reloaded.
                 prefs.set("network.websocket.delay-failed-reconnects", false)?;
+                prefs.set("browser.sessionhistory.max_entries", FIREFOX_HISTORY)?;
                 for name in FIREFOX_PROCESSES_OFF {
                     prefs.set(name, false)?;
                 }
@@ -924,6 +938,7 @@ mod tests {
         assert!(prefs.get("ui.prefersReducedMotion").is_none());
         assert_eq!(prefs["dom.ipc.processCount"], 1);
         assert_eq!(prefs["network.process.enabled"], false);
+        assert_eq!(prefs["browser.sessionhistory.max_entries"], 1000);
         assert_eq!(prefs["network.websocket.delay-failed-reconnects"], false);
     }
 

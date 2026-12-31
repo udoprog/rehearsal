@@ -44,10 +44,12 @@ use crate::Engine;
 
 /// The most history entries a page may have and still be kept for another test.
 ///
-/// A page cannot shorten its history, so what every test pushes adds up. Firefox
-/// keeps 50 entries and then drops the oldest for each new one, so this leaves a
-/// test at least half of them.
-pub(crate) const HISTORY_LIMIT: u64 = 25;
+/// A page cannot shorten its history, so what every test pushes adds up. A
+/// browser that is full drops the oldest entry for each new one, so this leaves
+/// a test at least half of what it keeps.
+pub(crate) fn history_limit(engine: Engine) -> u64 {
+    engine.history_entries() / 2
+}
 
 /// How long the page may take to take the application down or to show it. A
 /// stage gives up on what the browser does not answer well before.

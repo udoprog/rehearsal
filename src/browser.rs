@@ -22,7 +22,7 @@ use crate::direct::{self, Direct};
 use crate::driver::{self, Driver, QUIT_TIMEOUT, STARTUP_TIMEOUT, with_cleanup};
 use crate::finding::{LOAD_TIMEOUT, WAIT_TIMEOUT};
 use crate::page_log::{Entry, PageLog};
-use crate::stage::{Forward, HISTORY_LIMIT, Shown, Stuck};
+use crate::stage::{Forward, Shown, Stuck, history_limit};
 use crate::test_driver::viewport::{self, Viewport};
 use crate::timings::{Phase, phase};
 use crate::waking;
@@ -576,7 +576,7 @@ impl Browser {
     /// its server is still there, so that [`Browser::reset`] can show it again.
     ///
     /// Where that cannot be done, the application left something behind, or the
-    /// page's history has grown past [`HISTORY_LIMIT`], the page is let go of,
+    /// page's history has grown past [`history_limit`], the page is let go of,
     /// and the next one is loaded from another address: one that nothing is
     /// stored for.
     async fn clear_stage(&mut self) {
@@ -588,14 +588,15 @@ impl Browser {
         }
 
         let driver = &self.driver.inner;
+        let limit = history_limit(self.webdriver.engine());
 
         let left = match phase(Phase::StageDown, crate::stage::down(driver, false)).await {
             Ok(Some(left)) if left.is_empty() => match crate::stage::history(driver).await {
-                Ok(entries) if entries <= HISTORY_LIMIT => {
+                Ok(entries) if entries <= limit => {
                     self.cleared = true;
                     return;
                 }
-                Ok(entries) => vec![format!("a page with {entries} history entries")],
+                Ok(_) => vec![format!("a page with more than {limit} history entries")],
                 Err(error) => vec![self.not_answered(&error)],
             },
             Ok(Some(left)) => left,
@@ -2794,9 +2795,14 @@ mod browser_tests {
         use tokio::net::TcpListener;
         use tokio::task::JoinHandle;
 
-        use crate::stage::HISTORY_LIMIT;
+        use crate::stage::history_limit;
 
-        const STAGE: &str = "<p>staged</p><script>\
+        // Firefox drops the entries of a frame that a script has added, so these
+        // are the page's own.
+        const STAGE: &str = "<p>staged</p>\
+            <iframe src=/frame></iframe><iframe src=/frame></iframe><iframe src=/frame></iframe><iframe src=/frame></iframe>\
+            <iframe src=/frame></iframe><iframe src=/frame></iframe><iframe src=/frame></iframe><iframe src=/frame></iframe>\
+            <script>\
             window.rehearsalStage = {\
                 down: async () => '[]',\
                 up: async path => history.replaceState(null, '', path),\
@@ -2819,13 +2825,18 @@ mod browser_tests {
                     while let Ok((mut stream, _)) = listener.accept().await {
                         // A connection may be opened and nothing asked on it.
                         tokio::spawn(async move {
-                            let Ok(1..) = stream.read(&mut [0; 8192]).await else {
+                            let mut request = [0; 8192];
+                            let Ok(1..) = stream.read(&mut request).await else {
                                 return;
+                            };
+                            let page = match request.starts_with(b"GET /frame ") {
+                                true => "<p>frame</p>",
+                                false => STAGE,
                             };
                             let response = format!(
                                 "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
-                                 content-length: {}\r\nconnection: close\r\n\r\n{STAGE}",
-                                STAGE.len()
+                                 content-length: {}\r\nconnection: close\r\n\r\n{page}",
+                                page.len()
                             );
                             _ = stream.write_all(response.as_bytes()).await;
                         });
@@ -2845,44 +2856,81 @@ mod browser_tests {
             }
         }
 
-        /// Push entries until the page has `entries` of them.
+        /// Push entries until the page has `entries` of them. A browser takes no
+        /// more than 200 within 10 seconds from one frame, so its frames take
+        /// turns.
         async fn fill(driver: &TestDriver, entries: u64) -> Result<()> {
-            let script = format!(
-                "while (history.length < {entries}) history.pushState(null, '', location.href); \
-                 return history.length;"
-            );
-            let length = eval(driver, &script).await?;
+            const FILL: &str = "\
+                const entries = arguments[0]; \
+                for (let i = 0; history.length < entries && i < 2 * entries; i++) \
+                    frames[i % frames.length].history.pushState(null, ''); \
+                return history.length;";
+
+            let args = vec![serde_json::json!(entries)];
+            let length = driver.inner.execute(FILL, args).await?.json().clone();
             ensure!(length == entries, "{length} entries, not {entries}");
             Ok(())
         }
 
+        /// How many entries there are before and after one more is pushed.
+        async fn push(driver: &TestDriver) -> Result<(u64, u64)> {
+            let lengths = eval(
+                driver,
+                "const before = history.length; \
+                 history.pushState(null, '', '/pushed'); \
+                 return [before, history.length];",
+            )
+            .await?;
+            Ok(serde_json::from_value(lengths)?)
+        }
+
         let mut browser = open_staged().await?;
+        let engine = browser.webdriver.engine();
+        let limit = history_limit(engine);
 
         let result = async {
             let mut fixture = Staged::start(()).await?;
             let kept = browser.reset(&mut fixture).await?;
             ensure!(!kept, "there was no page to keep");
 
-            fill(&browser.driver, HISTORY_LIMIT).await?;
+            fill(&browser.driver, limit).await?;
             browser.clear_stage().await;
             let kept = browser.reset(&mut fixture).await?;
             ensure!(kept, "a page with a short history was not kept");
 
-            fill(&browser.driver, HISTORY_LIMIT + 1).await?;
+            let lengths = push(&browser.driver).await?;
+            ensure!(lengths == (limit, limit + 1), "a push made {lengths:?}");
+
+            let back = browser
+                .driver
+                .inner
+                .execute_async(
+                    "const done = arguments[0]; \
+                     onpopstate = () => done([location.pathname, history.length]); \
+                     history.back();",
+                    Vec::new(),
+                )
+                .await?;
+            let back = back.json();
+            ensure!(
+                *back == serde_json::json!(["/", limit + 1]),
+                "back at {back}"
+            );
+
+            // The browser keeps as many as it is taken to.
+            fill(&browser.driver, engine.history_entries()).await?;
             browser.clear_stage().await;
             let kept = browser.reset(&mut fixture).await?;
             ensure!(!kept, "a page with a long history was kept");
 
-            let lengths = eval(
-                &browser.driver,
-                "const before = history.length; \
-                 history.pushState(null, '', location.href); \
-                 return [before, history.length];",
-            )
-            .await?;
-            let before = lengths[0].as_u64().context("a length")?;
+            let (before, after) = push(&browser.driver).await?;
             ensure!(before <= 2, "the fresh page has {before} history entries");
-            ensure!(lengths[1] == before + 1, "a push made {lengths}");
+            ensure!(after == before + 1, "a push made {after} of {before}");
+
+            fill(&browser.driver, limit + 1).await?;
+            browser.clear_stage().await;
+            let kept = browser.reset(&mut fixture).await?;
+            ensure!(!kept, "a page just past the limit was kept");
 
             fixture.quit().await
         }

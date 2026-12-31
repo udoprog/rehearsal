@@ -460,9 +460,10 @@ impl Config {
     /// without `'self'`, or its host is a name other than `localhost`.
     ///
     /// The page's history is not cleared between tests, so going back too far
-    /// may land on an entry of an earlier test. A page whose history has grown
-    /// long is replaced by a fresh one, though a single test can still reach the
-    /// most entries the browser keeps.
+    /// may land on an entry of an earlier test. A page with more than 500 history
+    /// entries in Firefox, or 25 in Chrome, is replaced by a fresh one. That is
+    /// half of what the browser keeps, so a single test can still reach the most:
+    /// 1000 in Firefox, which is told to keep that many, and 50 in Chrome.
     ///
     /// The page is loaded through an address that stays the same from test to
     /// test and leads to the fixture under way, so **the page is not at
