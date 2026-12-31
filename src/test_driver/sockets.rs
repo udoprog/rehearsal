@@ -37,10 +37,10 @@ macro_rules! sockets {
                  s.sockets.add(this); \
                  if (s.hold !== null) { \
                      const copy = ArrayBuffer.isView(data) \
-                         ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice() \
-                         : data instanceof ArrayBuffer ? data.slice(0) : data; \
+                         ? new window.Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice() \
+                         : data instanceof window.ArrayBuffer ? data.slice(0) : data; \
                      const text = typeof copy === 'string' ? copy \
-                         : copy instanceof Uint8Array || copy instanceof ArrayBuffer \
+                         : copy instanceof window.Uint8Array || copy instanceof window.ArrayBuffer \
                              ? new TextDecoder().decode(copy) : null; \
                      if (s.hold === true || (text !== null && text.includes(s.hold))) { \
                          s.held.push([this, copy]); \
@@ -87,7 +87,7 @@ macro_rules! fetches {
                      try { url = new URL(given, location.href).href; } catch (e) {} \
                      if (url.includes(f.hold)) { \
                          f.unanswered += 1; \
-                         return new Promise((resolve, reject) => f.held.push( \
+                         return new window.Promise((resolve, reject) => f.held.push( \
                              () => real.call(window, input, init).then(resolve, reject) \
                                  .finally(() => { f.unanswered -= 1; }))); \
                      } \
@@ -112,7 +112,9 @@ impl TestDriver {
     /// **Start tracking this page's `WebSocket`s**, without holding or
     /// refusing anything, so a later [`Self::disconnect_websockets`] knows
     /// the sockets the page has meanwhile opened or sent on. Lasts until the
-    /// page is next loaded.
+    /// page is next loaded or, where the suite is
+    /// [staged](crate::Config::staged), left with [`Self::go`] or
+    /// [`Self::visit`].
     ///
     /// The first of the `WebSocket` calls in a page, this or any other,
     /// patches `WebSocket.prototype.send` and wraps the `WebSocket`
@@ -121,7 +123,7 @@ impl TestDriver {
     /// quiet since is not known. Tracking is idempotent. The patched `send`
     /// calls the `send` in place when it was installed, so
     /// [`Self::delay_websocket_sends`] composes with it only when it is
-    /// installed after, and undone before the page is next loaded.
+    /// installed after, and undone before this ends.
     pub async fn track_websockets(&self) -> Result<()> {
         self.inject(concat!("() => { ", sockets!(), " }"), Vec::new())
             .await
@@ -136,7 +138,7 @@ impl TestDriver {
     /// What is held is a copy taken when the page sent it, so a page reusing
     /// the buffer it sent from does not change what is finally sent. Holding
     /// again replaces what is matched and keeps what is already held. Lasts
-    /// until released or the page is next loaded.
+    /// until released, or for as long as [`Self::track_websockets`] does.
     ///
     /// Which sockets are seen is said at [`Self::track_websockets`].
     pub async fn hold_websocket_sends(&self, matching: Option<&str>) -> Result<()> {
@@ -181,9 +183,11 @@ impl TestDriver {
     /// **Hold every `fetch` in this page** whose URL contains `url_part`, or
     /// every fetch with an empty one, instead of making it, until
     /// [`Self::release_fetches`]. The URL matched is the absolute one, the
-    /// page's own resolved against the page's address. Holding again replaces what is matched and keeps
-    /// what is already held. Lasts until released or the page is next
-    /// loaded.
+    /// page's own resolved against the page's address. Holding again replaces
+    /// what is matched and keeps what is already held. Lasts until released, or
+    /// the page is next loaded or, where the suite is
+    /// [staged](crate::Config::staged), left with [`Self::go`] or
+    /// [`Self::visit`].
     pub async fn hold_fetches(&self, url_part: &str) -> Result<()> {
         let function = concat!("part => { ", fetches!(), " f.hold = part; }");
 

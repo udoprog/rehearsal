@@ -1,12 +1,12 @@
 //! What is injected into the page: `watch_for_errors`, `error_seen`,
 //! `ensure_no_errors`, `forget_errors`,
 //! `capture_clipboard`, `wait_copied`, `delay_websocket_sends`,
-//! `stop_delaying_websocket_sends`, `watch_mutations` and `mutations`, and what they say on a page
-//! that blocks them.
+//! `stop_delaying_websocket_sends`, `watch_mutations` and `mutations`, also on a
+//! page that forbids inline scripts.
 
 use rehearsal::prelude::*;
 
-use crate::{BRIEF, Page, Pages, eval, logged_exactly};
+use crate::{BRIEF, Page, Pages, eval, logged, logged_exactly};
 
 pub const PAGE: Page = Page {
     name: "scripts",
@@ -77,10 +77,64 @@ on("declare", () => {
 /// Where [`LOCKED`] is served, as [`Page::name`] is.
 pub const LOCKED_NAME: &str = "locked";
 
-/// A page that forbids inline scripts, served with [`LOCKED_POLICY`]. It has
-/// none of its own, so it is not a [`Page`].
-pub const LOCKED: &str =
-    "<!doctype html><html><head><title>locked</title></head><body>Locked</body></html>";
+/// A page that forbids inline scripts, served with [`LOCKED_POLICY`]. Its
+/// script is [`LOCKED_SCRIPT`], so it is not a [`Page`].
+pub const LOCKED: &str = r##"<!doctype html>
+<html>
+<head><title>locked</title></head>
+<body>
+<button data-test="throw">Throw</button>
+<button data-test="reject">Reject</button>
+<button data-test="complain">Complain</button>
+<button data-test="copy">Copy</button>
+<button data-test="store">Store</button>
+<button data-test="fetch">Fetch</button>
+<button data-test="send">Send</button>
+<a data-test="save" href="/download.json" download>Save</a>
+<ol data-test="log"></ol>
+<script src="/locked.js"></script>
+</body>
+</html>
+"##;
+
+/// Where [`LOCKED_SCRIPT`] is served.
+pub const LOCKED_SCRIPT_NAME: &str = "locked.js";
+
+/// The script of [`LOCKED`].
+pub const LOCKED_SCRIPT: &str = r##"
+const record = line => {
+    const item = document.createElement("li");
+    item.textContent = line;
+    document.querySelector("[data-test=log]").append(item);
+};
+const on = (test, run) => document.querySelector(`[data-test=${test}]`).addEventListener("click", run);
+on("throw", () => setTimeout(() => { throw new Error("boom"); }));
+on("reject", () => { Promise.reject(new TypeError("nope")); });
+on("complain", () => console.error("complained", { code: 7 }));
+on("copy", () => {
+    const copied = navigator.clipboard.writeText("copied text");
+    record(`copying is a promise: ${copied instanceof Promise}`);
+});
+on("store", () => {
+    try {
+        record(`read ${localStorage.getItem("key")}`);
+    } catch (e) {
+        record(`blocked ${e.name}`);
+    }
+});
+on("fetch", () => {
+    const answer = fetch("/download.json");
+    record(`fetching is a promise: ${answer instanceof Promise}`);
+    answer.then(response => record(`answered ${response.status}`));
+});
+on("send", () => {
+    const socket = new WebSocket(`ws://${location.host}/socket`);
+    socket.binaryType = "arraybuffer";
+    socket.addEventListener("open", () => socket.send(new TextEncoder().encode("hello").buffer));
+    socket.addEventListener("message", e => record(`echoed ${new TextDecoder().decode(e.data)}`));
+});
+document.body.dataset.page = "locked";
+"##;
 
 /// The header [`LOCKED`] is served with.
 pub const LOCKED_POLICY: &str = "content-security-policy: script-src 'self'\r\n";
@@ -386,39 +440,86 @@ pub async fn capture_clipboard_fails_on_a_page_without_one(
     Ok(())
 }
 
-pub async fn injected_scripts_fail_on_a_page_that_blocks_them(
+pub async fn watch_for_errors_hears_a_page_that_blocks_scripts(
     driver: &mut TestDriver,
     pages: &mut Pages,
 ) -> Result<()> {
     driver.webdriver().goto(pages.address(LOCKED_NAME)).await?;
+    driver.wait_page(LOCKED_NAME).await?;
+    ensure!(driver.error_seen().await?.is_none(), "a quiet page threw");
 
-    let outcomes = [
-        ("hold_fetches", driver.hold_fetches("").await),
-        (
-            "hold_websocket_sends",
-            driver.hold_websocket_sends(None).await,
-        ),
-        (
-            "delay_websocket_sends",
-            driver.delay_websocket_sends(10).await,
-        ),
-        ("block_local_storage", driver.block_local_storage().await),
-        ("capture_clipboard", driver.capture_clipboard().await),
-        ("watch_for_errors", driver.watch_for_errors().await),
-    ];
+    let script = format!("{}:", pages.address(LOCKED_SCRIPT_NAME));
 
-    for (name, outcome) in outcomes {
-        let Err(error) = outcome else {
-            bail!("{name} passed on a page that blocked its script");
-        };
+    for (button, says) in [("throw", "Error: boom"), ("reject", "TypeError: nope")] {
+        driver
+            .press_nth(&format!("[data-test={button}]"), 0)
+            .await?;
+        threw(driver, says).await?;
 
-        let said = format!("{error:#}");
+        // What it said comes first and once, then where it was thrown.
+        let seen = driver.error_seen().await?.unwrap_or_default();
         ensure!(
-            said.contains("Content-Security-Policy"),
-            "{name} said {said:?}"
+            seen.starts_with(says) && seen.matches(says).count() == 1 && seen.contains(&script),
+            "heard {seen:?}"
         );
+        forget_the_throw(driver).await?;
     }
 
+    driver.press_nth("[data-test=complain]", 0).await?;
+    threw(driver, r#"complained {"code":7}"#).await?;
+    forget_the_throw(driver).await
+}
+
+pub async fn injected_scripts_run_on_a_page_that_blocks_scripts(
+    driver: &mut TestDriver,
+    pages: &mut Pages,
+) -> Result<()> {
+    driver.webdriver().goto(pages.address(LOCKED_NAME)).await?;
+    driver.wait_page(LOCKED_NAME).await?;
+
+    driver.capture_clipboard().await?;
+    driver.press_nth("[data-test=copy]", 0).await?;
+    driver.wait_copied("copied text").await?;
+
+    driver.block_local_storage().await?;
+    driver.press_nth("[data-test=store]", 0).await?;
+
+    driver.hold_fetches("download").await?;
+    driver.press_nth("[data-test=fetch]", 0).await?;
+    ensure!(driver.held_fetches().await? == 1, "the fetch is not held");
+    driver.release_fetches().await?;
+    logged(driver, "answered 200").await?;
+
+    driver.hold_websocket_sends(Some("hello")).await?;
+    driver.delay_websocket_sends(10).await?;
+    driver.press_nth("[data-test=send]", 0).await?;
+    driver
+        .wait_until("the send to be held", async || {
+            Ok(driver.held_websocket_sends().await? == 1)
+        })
+        .await?;
+    driver.stop_delaying_websocket_sends().await?;
+    driver.release_websocket_sends().await?;
+
+    logged_exactly(
+        driver,
+        [
+            "copying is a promise: true",
+            "blocked SecurityError",
+            "fetching is a promise: true",
+            "answered 200",
+            "echoed hello",
+        ],
+    )
+    .await?;
+
+    driver.disconnect_websockets().await?;
+    driver.reconnect_websockets().await?;
+
+    driver.capture_downloads().await?;
+    driver.press_nth("[data-test=save]", 0).await?;
+    let saved = driver.take_download().await?;
+    ensure!(saved.name() == "download.json", "saved {:?}", saved.name());
     Ok(())
 }
 

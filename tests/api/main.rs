@@ -142,6 +142,15 @@ fn respond(path: &str) -> (&'static str, &'static str, &'static str, String) {
         );
     }
 
+    if name == scripts::LOCKED_SCRIPT_NAME {
+        return (
+            "200 OK",
+            "text/javascript",
+            "",
+            scripts::LOCKED_SCRIPT.to_owned(),
+        );
+    }
+
     if name.is_empty() {
         let links = PAGES
             .iter()
@@ -500,7 +509,8 @@ mod suite {
             capture_clipboard_and_wait_copied,
             capture_clipboard_again_forgets_an_earlier_copy,
             capture_clipboard_fails_on_a_page_without_one,
-            injected_scripts_fail_on_a_page_that_blocks_them,
+            watch_for_errors_hears_a_page_that_blocks_scripts,
+            injected_scripts_run_on_a_page_that_blocks_scripts,
             delay_websocket_sends_patches_and_restores_send,
             watch_mutations_counts_changes,
             mutations_refuses_a_page_loaded_again,

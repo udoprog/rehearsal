@@ -39,8 +39,9 @@ impl TestDriver {
     ///
     /// What following a link with a `download` attribute would save is fetched
     /// and kept in the page, where [`Self::take_download`] reads it. Lasts
-    /// until the page is next loaded. Capturing again forgets what was kept
-    /// before.
+    /// until the page is next loaded or, where the suite is
+    /// [staged](crate::Config::staged), left with [`Self::go`] or
+    /// [`Self::visit`]. Capturing again forgets what was kept before.
     pub async fn capture_downloads(&self) -> Result<()> {
         let function = "() => { \
              for (const kept of document.querySelectorAll('[data-e2e-download]')) kept.remove(); \

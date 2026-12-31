@@ -140,50 +140,26 @@ impl TestDriver {
         self.load_timeout
     }
 
-    /// **Run `function`, a JavaScript function's source, as the page's own
-    /// script**, called with `args`.
+    /// **Run `function`, a JavaScript function's source, to change what the
+    /// page's own scripts see**, called with `args`.
     ///
-    /// A WebDriver script runs apart from the page in some browsers (Firefox
-    /// runs it in a sandbox), so what it puts on `window` or a prototype is
-    /// not what the page sees. A `<script>` element added to the document
-    /// runs as the page, and runs at once; it cannot read `arguments`, so the
-    /// call it makes is built in the page, with `args` as JSON.
-    ///
-    /// Fails if the page's Content-Security-Policy kept the script from
-    /// running, or if `function` threw. Neither reaches WebDriver by itself,
-    /// so the script leaves its outcome in an attribute of its own element,
-    /// which both sides of the sandbox can read.
+    /// It runs as a WebDriver script, which no Content-Security-Policy keeps
+    /// out. Firefox runs those in a sandbox: `window`, and what is reached
+    /// through it, is the page's, but JavaScript's own globals, such as `Error`
+    /// and `Promise`, are the sandbox's. What the page hands over is therefore
+    /// compared with `window.Error`, and what it is handed is made with
+    /// `window.Promise`.
     async fn inject(&self, function: &str, args: Vec<serde_json::Value>) -> Result<()> {
-        let script = "const [source, args] = arguments; \
-             const inject = document.createElement('script'); \
-             inject.textContent = `{ \
-                 const script = document.currentScript; \
-                 try { \
-                     (${source})(...${JSON.stringify(args)}); \
-                     script.setAttribute('data-outcome', 'finished'); \
-                 } catch (e) { \
-                     script.setAttribute('data-outcome', 'threw ' + e); \
-                 } \
-             }`; \
-             document.documentElement.appendChild(inject); \
-             inject.remove(); \
-             return inject.getAttribute('data-outcome');";
+        let script = format!(
+            "try {{ ({function})(...arguments); return null; }} \
+             catch (e) {{ return String(e); }}"
+        );
 
-        let outcome = self
-            .inner
-            .execute(
-                script,
-                vec![serde_json::json!(function), serde_json::json!(args)],
-            )
-            .await?;
+        let threw = self.inner.execute(script, args).await?;
 
-        match outcome.json().as_str() {
-            Some("finished") => Ok(()),
-            Some(threw) => bail!("a script injected into the page {threw}"),
-            None => bail!(
-                "a script injected into the page did not run, most likely because the page's \
-                 Content-Security-Policy forbids inline scripts"
-            ),
+        match threw.json().as_str() {
+            Some(threw) => bail!("a script injected into the page threw {threw}"),
+            None => Ok(()),
         }
     }
 

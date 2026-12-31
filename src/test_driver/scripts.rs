@@ -18,8 +18,9 @@ impl TestDriver {
     ///
     /// Replaces `navigator.clipboard.writeText` so the text it is handed is
     /// kept on the page instead, where [`Self::wait_copied`] reads it. Lasts
-    /// until the page is next loaded. Capturing again forgets what was copied
-    /// before.
+    /// until the page is next loaded or, where the suite is
+    /// [staged](crate::Config::staged), left with [`Self::go`] or
+    /// [`Self::visit`]. Capturing again forgets what was copied before.
     pub async fn capture_clipboard(&self) -> Result<()> {
         let function = concat!(
             "() => { ",
@@ -28,9 +29,10 @@ impl TestDriver {
              document.body.removeAttribute('data-copied'); \
              const { clipboard } = navigator; \
              const restore = keep(clipboard, 'writeText'); \
-             const captured = clipboard.writeText = async text => { \
+             const captured = clipboard.writeText = text => new window.Promise(done => { \
                  document.body.setAttribute('data-copied', text); \
-             }; \
+                 done(); \
+             }); \
              window.__e2eClipboard = { undo: () => { \
                  if (clipboard.writeText !== captured) \
                      return 'navigator.clipboard.writeText replaced'; \
@@ -46,7 +48,9 @@ impl TestDriver {
 
     /// Delay every `WebSocket` send in this page by `millis`, so what the page
     /// shows while a request is in flight can be observed. Lasts until
-    /// [`Self::stop_delaying_websocket_sends`] or the page is next loaded.
+    /// [`Self::stop_delaying_websocket_sends`], or the page is next loaded or,
+    /// where the suite is [staged](crate::Config::staged), left with
+    /// [`Self::go`] or [`Self::visit`].
     ///
     /// This defers the call into the real `WebSocket.send`, which means it
     /// must not defer with the caller's own bytes: `send_with_u8_array` hands
@@ -96,10 +100,10 @@ impl TestDriver {
 
     /// Undo [`Self::delay_websocket_sends`], now that whatever it was
     /// installed to slow down has been observed. The patched `send` stays in
-    /// effect for the rest of the page's life otherwise, taxing every later
-    /// request on the same connection by the same delay -- fine for a test
-    /// that stops looking right after, a trap for one that keeps going and
-    /// pays it on every send from here to the next page load.
+    /// effect for as long as [`Self::delay_websocket_sends`] says otherwise,
+    /// taxing every later request on the same connection by the same delay --
+    /// fine for a test that stops looking right after, a trap for one that
+    /// keeps going and pays it on every send.
     pub async fn stop_delaying_websocket_sends(&self) -> Result<()> {
         self.inject("() => { window.__e2eDelay?.stop(); }", Vec::new())
             .await
@@ -117,10 +121,8 @@ impl TestDriver {
 
     /// Start watching for anything the page throws.
     ///
-    /// The listener is installed by a script that keeps its names to itself,
-    /// so it neither collides with the page's globals nor claims any the page
-    /// declares later. This fails if that script did not run, since a watch
-    /// that never started would let every throw pass unheard.
+    /// This works whatever the page's Content-Security-Policy, and claims none
+    /// of the page's global names.
     ///
     /// What it records for a thrown error is its message followed by its
     /// stack, since some browsers (Firefox) keep only the frames in the stack.
@@ -245,7 +247,7 @@ impl TestDriver {
              }; \
              const told = thrown => { \
                  const head = text(thrown); \
-                 if (!(thrown instanceof Error)) { return head; } \
+                 if (!(thrown instanceof window.Error)) { return head; } \
                  const stack = String(thrown.stack || ''); \
                  return stack.startsWith(head) ? stack : head + '\\n' + stack; \
              }; \
@@ -397,8 +399,9 @@ impl TestDriver {
     /// How many changes [`Self::watch_mutations`] has seen, and what each was:
     /// its kind, the attribute where it was one, and the class of the node.
     ///
-    /// Fails where the page has no watch: it was loaded again since, which
-    /// takes the watch with it, or was never watched.
+    /// Fails where the page has no watch: it was never watched, or was since
+    /// loaded again or, where the suite is [staged](crate::Config::staged),
+    /// left with [`Self::go`] or [`Self::visit`], which takes the watch with it.
     pub async fn mutations(&self) -> Result<(u64, Vec<String>)> {
         let value = self
             .inner
