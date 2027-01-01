@@ -23,7 +23,7 @@ jobs:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@1.89
     - run: cargo build --lib
-    - run: cargo build -p rehearsal-yew023
+    - run: cargo build -p rehearsal-stage -p rehearsal-yew023 -p rehearsal-leptos08
 
   test:
     runs-on: ubuntu-latest
@@ -42,13 +42,21 @@ jobs:
       with:
         targets: wasm32-unknown-unknown
         components: clippy
-    - run: cargo clippy -p rehearsal-yew023 -p yew-example --target wasm32-unknown-unknown --lib --bins
-    - run: cargo test -p rehearsal-yew023
+    - run: cargo clippy -p rehearsal-stage -p rehearsal-yew023 -p rehearsal-leptos08 -p yew-example -p leptos-example --target wasm32-unknown-unknown --lib --bins
+    - run: cargo test -p rehearsal-stage -p rehearsal-yew023 -p rehearsal-leptos08
     - uses: taiki-e/install-action@v2
       with:
         tool: trunk
     - run: cargo test -p yew-example -- --browser chrome
     - run: cargo test -p yew-example -- --browser firefox
+    - run: cargo test -p leptos-example -- --browser chrome
+    - run: cargo test -p leptos-example -- --browser firefox
+    - run: cargo test -p leptos-example -- --browser chrome
+      env:
+        TRUNK_BUILD_FEATURES: delegation
+    - run: cargo test -p leptos-example -- --browser firefox
+      env:
+        TRUNK_BUILD_FEATURES: delegation
 
   check:
     runs-on: ${{ matrix.os }}

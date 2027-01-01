@@ -10,7 +10,7 @@ Browser tests for web applications, and the runner that drives them.
 Works with any web application, whatever it is written in: a suite names the
 [`Fixture`] that starts the application under test for every test, and each test
 is handed a [`TestDriver`] pointed at it. Frontends built with [Trunk], such as
-[Yew] applications, are built by the runner itself.
+[Yew] and [Leptos] applications, are built by the runner itself.
 
 What the runner takes care of:
 
@@ -117,16 +117,19 @@ cargo run -p rehearsal --example static_page
 ## Resetting in place
 
 Loading a page is most of what a short test costs. An application wrapped in a
-stage is instead taken down and shown afresh in the page it is already in. For
-[Yew] 0.23, that is the `Stage` component of [`rehearsal-yew023`]:
+stage is instead taken down and shown afresh in the page it is already in. That is
+the `Stage` component of [`rehearsal-yew023`] for [Yew] 0.23, and of
+[`rehearsal-leptos08`] for [Leptos] 0.8:
 
 ```text
 html! { <Stage><App /></Stage> }
+view! { <Stage><App /></Stage> }
 ```
 
 The suite asks for it with [`Config::staged`]. Every test still gets a fixture
 of its own, and a fresh page is loaded wherever something was left behind that
-would reach the next test. [`examples/yew`] is an application with such a suite.
+would reach the next test. [`examples/yew`] and [`examples/leptos`] are
+applications with such a suite.
 
 Within a test, [`TestDriver::route`] goes to another address as a link in the
 application does, staged or not, and takes nothing down.
@@ -215,8 +218,11 @@ CPU where Chrome uses no GPU. With `--headed`, it has what the machine has.
 [`TestDriver::route`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html#method.route
 [`TestDriver::snapshot`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html#method.snapshot
 [`TestDriver`]: https://docs.rs/rehearsal/latest/rehearsal/struct.TestDriver.html
+[`rehearsal-leptos08`]: https://docs.rs/rehearsal-leptos08
 [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023
+[`examples/leptos`]: https://github.com/udoprog/rehearsal/tree/main/examples/leptos
 [`examples/yew`]: https://github.com/udoprog/rehearsal/tree/main/examples/yew
+[Leptos]: https://leptos.dev
 [Config::staged]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 [Trunk]: https://trunkrs.dev
 [trug]: https://github.com/udoprog/trug

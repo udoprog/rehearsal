@@ -1,9 +1,9 @@
 //! **Resetting an application in the page it is already in**, for a suite that
 //! is [staged](crate::Config::staged).
 //!
-//! The page's half is `window.rehearsalStage`, which a stage such as the one in
-//! `rehearsal-yew023` puts there. It has two functions, both answering with a
-//! promise:
+//! The page's half is `window.rehearsalStage`, which `rehearsal-stage` puts there
+//! for the stages in `rehearsal-yew023` and `rehearsal-leptos08`. It has two
+//! functions, both answering with a promise:
 //!
 //! * `down(keep)` takes the application down, and answers with a JSON array of
 //!   what it left behind, in words. What the browser stores for the page is
