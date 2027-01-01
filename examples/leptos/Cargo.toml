@@ -1,0 +1,31 @@
+[package]
+name = "leptos-example"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[[bin]]
+name = "leptos-example"
+path = "src/main.rs"
+test = false
+
+[[test]]
+name = "suite"
+harness = false
+
+[features]
+delegation = ["leptos/delegation"]
+
+[dependencies]
+gloo-net = { version = "0.8.0", default-features = false, features = ["http"] }
+leptos = { version = "0.8.24", features = ["csr"] }
+leptos_meta = "0.8.7"
+leptos_router = "0.8.17"
+rehearsal-leptos08 = { version = "0.1.0", path = "../../rehearsal-leptos08" }
+web-sys = { version = "0.3.109", features = ["Document", "HtmlElement", "DomStringMap"] }
+
+[dev-dependencies]
+anyhow = "1.0.106"
+rehearsal = { path = "../.." }
+serde_json = "1.0.158"
+tokio = { version = "1.55.1", features = ["full"] }
