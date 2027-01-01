@@ -77,7 +77,7 @@ it, and what goes unnoticed.
   `on_cleanup`, or read with `try_get`.
 
 [`Config::staged`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
-[Leptos]: https://leptos.dev
 [`rehearsal`]: https://docs.rs/rehearsal
 [`Stage`]: https://docs.rs/rehearsal-leptos08/latest/rehearsal_leptos08/fn.Stage.html
+[Leptos]: https://leptos.dev
 [What is reset]: https://docs.rs/rehearsal-stage/latest/rehearsal_stage/#what-is-reset

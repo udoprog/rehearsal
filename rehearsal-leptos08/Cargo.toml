@@ -11,7 +11,7 @@ documentation = "https://docs.rs/rehearsal-leptos08"
 readme = "README.md"
 repository = "https://github.com/udoprog/rehearsal"
 license = "MIT OR Apache-2.0"
-keywords = ["browser", "e2e", "testing", "wasm", "leptos"]
+keywords = ["browser", "e2e", "leptos", "testing", "wasm"]
 categories = ["development-tools::testing", "wasm", "web-programming"]
 
 [dependencies]

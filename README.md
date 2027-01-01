@@ -222,8 +222,8 @@ CPU where Chrome uses no GPU. With `--headed`, it has what the machine has.
 [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023
 [`examples/leptos`]: https://github.com/udoprog/rehearsal/tree/main/examples/leptos
 [`examples/yew`]: https://github.com/udoprog/rehearsal/tree/main/examples/yew
-[Leptos]: https://leptos.dev
 [Config::staged]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
+[Leptos]: https://leptos.dev
 [Trunk]: https://trunkrs.dev
 [trug]: https://github.com/udoprog/trug
 [Yew]: https://yew.rs
