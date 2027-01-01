@@ -46,41 +46,16 @@ Where no test drives the browser, a [`Stage`] only shows its children.
 
 Everything under the [`Stage`] is dropped and created again, so component
 state, contexts and whatever they clean up after themselves go with it.
-Local and session storage, IndexedDB and caches are cleared, and the
-address, the title and the attributes of `<html>` and `<body>` are set back.
-A database that the browser has not deleted within half a second counts as left
-behind.
 
-Timeouts, intervals, animation frames and idle callbacks the application
-left running are cancelled. One that may yet clear something away is
-waited for, for half a second at most.
+What the browser stores for the page is cleared too, timers are cancelled, and
+the address, the title and the attributes of `<html>` and `<body>` are set back.
+Where something else is left behind that would reach the next test, the runner
+says what it was and loads a fresh page instead. [What is reset] has the whole of
+it, and what goes unnoticed.
 
-Where the application leaves something behind that would reach the next test
-(a request, a socket, a listener on the window, the document, `<html>` or
-`<body>`, an element of its own anywhere on the page), the runner says what it
-was and loads a fresh page instead.
-
-Listeners on other elements outside the [`Stage`], and changes to their
-attributes, are not noticed. Nor is a listener on `<html>` or `<body>` whose
-options are a `capture` of `true` and a `passive`, and nothing else: that is
-how Yew itself listens there.
-
-The same goes for what a test replaced in the browser and did not put back:
-anything of `history`, `navigator`, `document`, `screen`, `performance`,
-`console`, `Math`, `Date` and the like, and the functions of `window` and of
-prototypes that tests tend to replace, such as `fetch`, `open` and
-`WebSocket.prototype.send`. Other prototypes are not looked at.
-
-The page's own stylesheets are looked at too, those of its `<link>` and
-`<style>` elements and `document.adoptedStyleSheets`: rules added, removed or
-replaced, nested ones included, what `mediaText` says, whether a sheet is
-`disabled`, and how many properties a rule sets. What is not noticed is a
-property that was there and has another value, or another selector for the same
-rule. Nor is anything in a sheet that another one imports, and of a sheet from
-another origin only its own `disabled` and `mediaText` are seen.
-
-A `<link>` the page has enabled counts as changed even where it is disabled and
-enabled again, as the browser loads a new sheet for it.
+A listener on `<html>` or `<body>` whose options are a `capture` of `true` and a
+`passive`, and nothing else, is not noticed either: that is how Yew itself
+listens there. Nor is one for `popstate` or `hashchange`, which routers keep.
 
 **State in a `static` or a `thread_local!` is neither reset nor noticed**, and
 a timer that was to change it may have been cancelled. Keep such state in a
@@ -89,4 +64,5 @@ component or a context under the [`Stage`].
 [`Config::staged`]: https://docs.rs/rehearsal/latest/rehearsal/struct.Config.html#method.staged
 [`rehearsal`]: https://docs.rs/rehearsal
 [`Stage`]: https://docs.rs/rehearsal-yew023/latest/rehearsal_yew023/struct.Stage.html
+[What is reset]: https://docs.rs/rehearsal-stage/latest/rehearsal_stage/#what-is-reset
 [Yew]: https://yew.rs

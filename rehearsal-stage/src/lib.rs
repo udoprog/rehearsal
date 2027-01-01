@@ -6,7 +6,8 @@
 //! [`rehearsal`] resets an application in place between browser tests.
 //!
 //! **This is for crates that provide a stage, not for applications.** Those wrap
-//! themselves in the stage of their framework, such as [`rehearsal-yew023`].
+//! themselves in the stage of their framework, [`rehearsal-yew023`] or
+//! [`rehearsal-leptos08`].
 //!
 //! It keeps count of what an application starts and has not ended, clears away
 //! what can be cleared, and says what else was left behind. What remains for the
@@ -33,6 +34,54 @@
 //! }
 //! ```
 //!
+//! <br>
+//!
+//! ## What is reset
+//!
+//! The framework's stage drops everything under it and creates it again. The rest
+//! is the same for every one of them.
+//!
+//! Local and session storage, IndexedDB and caches are cleared, and the
+//! address, the title and the attributes of `<html>` and `<body>` are set back.
+//! A database that the browser has not deleted within half a second counts as left
+//! behind.
+//!
+//! Timeouts, intervals, animation frames and idle callbacks the application
+//! left running are cancelled. One that may yet clear something away is
+//! waited for, for half a second at most. So is one the framework may not be able
+//! to go on without, which then runs although the application is gone: a timeout
+//! without a delay for Yew, an animation frame for Leptos.
+//!
+//! Where the application leaves something behind that would reach the next test
+//! (a request, a socket, a listener on the window, the document, `<html>` or
+//! `<body>`, an element of its own anywhere on the page), the runner says what it
+//! was and loads a fresh page instead.
+//!
+//! Listeners on other elements outside the stage, and changes to their
+//! attributes, are not noticed. Nor are listeners for `error` and
+//! `unhandledrejection`.
+//!
+//! What a test replaced in the browser and did not put back is noticed too:
+//! anything of `history`, `navigator`, `document`, `screen`, `performance`,
+//! `console`, `Math`, `Date` and the like, and the functions of `window` and of
+//! prototypes that tests tend to replace, such as `fetch`, `open` and
+//! `WebSocket.prototype.send`. Other prototypes are not looked at.
+//!
+//! The page's own stylesheets are looked at too, those of its `<link>` and
+//! `<style>` elements and `document.adoptedStyleSheets`: rules added, removed or
+//! replaced, nested ones included, what `mediaText` says, whether a sheet is
+//! `disabled`, and how many properties a rule sets. What is not noticed is a
+//! property that was there and has another value, or another selector for the same
+//! rule. Nor is anything in a sheet that another one imports, and of a sheet from
+//! another origin only its own `disabled` and `mediaText` are seen.
+//!
+//! A `<link>` the page has enabled counts as changed even where it is disabled and
+//! enabled again, as the browser loads a new sheet for it.
+//!
+//! State in a `static` or a `thread_local!` is neither reset nor noticed, and
+//! a timer that was to change it may have been cancelled.
+//!
+//! [`rehearsal-leptos08`]: https://docs.rs/rehearsal-leptos08
 //! [`rehearsal-yew023`]: https://docs.rs/rehearsal-yew023
 //! [`rehearsal`]: https://docs.rs/rehearsal
 

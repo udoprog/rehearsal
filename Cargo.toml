@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "rehearsal-stage", "rehearsal-yew023", "examples/yew"]
+members = [".", "rehearsal-stage", "rehearsal-yew023", "rehearsal-leptos08", "examples/yew"]
 default-members = ["."]
 
 [package]
