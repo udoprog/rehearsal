@@ -93,16 +93,10 @@
 use wasm_bindgen::prelude::*;
 use yew::prelude::*;
 
-#[wasm_bindgen(module = "/src/stage.js")]
+#[wasm_bindgen(module = "/src/yew.js")]
 extern "C" {
-    /// Whether a test drives the browser, and no other stage is on the page.
-    fn driven() -> bool;
-    /// Let the runner call `show`, with whether the application is to be there.
-    fn install(show: &js_sys::Function);
-    #[wasm_bindgen(js_name = isDown)]
-    fn is_down();
-    #[wasm_bindgen(js_name = isUp)]
-    fn is_up();
+    /// What Yew does of its own accord.
+    fn framework() -> JsValue;
 }
 
 /// Properties of a [`Stage`].
@@ -135,12 +129,9 @@ impl Component for Stage {
     // Installed here rather than once rendered, so that what the children start
     // is counted from the first.
     fn create(ctx: &Context<Self>) -> Self {
-        if driven() {
+        if rehearsal_stage::driven() {
             let link = ctx.link().clone();
-            let show = Closure::<dyn Fn(bool)>::new(move |up| link.send_message(up));
-
-            // Kept for as long as the page is.
-            install(show.into_js_value().unchecked_ref());
+            rehearsal_stage::install(&framework(), move |up| link.send_message(up));
         }
 
         Self {
@@ -174,9 +165,9 @@ impl Component for Stage {
         }
 
         if self.up {
-            is_up();
+            rehearsal_stage::is_up();
         } else {
-            is_down();
+            rehearsal_stage::is_down();
         }
     }
 }

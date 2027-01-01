@@ -1,0 +1,21 @@
+[package]
+name = "rehearsal-stage"
+version = "0.1.0"
+authors = ["John-John Tedro <udoprog@tedro.se>"]
+edition = "2024"
+rust-version = "1.89"
+description = """
+The page's half of a stage, which rehearsal resets an application through.
+"""
+documentation = "https://docs.rs/rehearsal-stage"
+readme = "README.md"
+repository = "https://github.com/udoprog/rehearsal"
+license = "MIT OR Apache-2.0"
+keywords = ["browser", "e2e", "testing", "wasm", "stage"]
+categories = ["development-tools::testing", "wasm", "web-programming"]
+
+[dependencies]
+wasm-bindgen = "0.2.132"
+
+[dev-dependencies]
+js-sys = "0.3.109"

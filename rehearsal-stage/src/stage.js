@@ -20,14 +20,8 @@ const LATE = Symbol("late");
 /// Set by the build tools' loaders, by chromedriver, and for a frame's index.
 const NOT_OURS = /^(\d+|wasmBindings|\$?cdc_.*|se_exportedFunctionSymbol|ret_nodes)$/;
 
-/// The runner's own error watch, which goes on hearing the next test, and the
-/// listeners routers keep for as long as the page lives.
-const KEPT_LISTENERS = new Set(["error", "unhandledrejection", "popstate", "hashchange"]);
-
-/// Yew hears events for its components on the element it is mounted on, and goes
-/// on doing so once they are gone. Only its options tell its listeners from others:
-/// what else sets these two alone is taken for its own.
-const byYew = options => options?.capture === true && Object.keys(options).join() === "capture,passive";
+/// The runner's own error watch, which goes on hearing the next test.
+const KEPT_LISTENERS = new Set(["error", "unhandledrejection"]);
 
 export const driven = () => navigator.webdriver === true && !("rehearsalStage" in window);
 
@@ -37,14 +31,21 @@ let upped = () => {};
 export const isDown = () => downed();
 export const isUp = () => upped();
 
-export function install(show) {
+/// `framework` says what the framework does of its own accord, each where it does:
+///
+/// * `keeps(target, type, options)`: whether a listener is one it has for as long
+///   as the page lives.
+/// * `yields(ms)`: whether a timeout of `ms` may be one it cannot go on without.
+/// * `frames`: that it waits for animation frames it cannot go on without.
+export function install(show, framework) {
   const wait = window.setTimeout.bind(window);
-  const started = track();
+  const started = track(framework);
   const page = remember();
 
   const drain = async () => {
     const until = performance.now() + DRAIN;
     await new Promise(done => wait(done));
+    if (framework.frames) started.keepFrames();
     while (started.ending(() => page.changed().length > 0) && performance.now() < until) {
       await new Promise(done => wait(done, 1));
     }
@@ -81,7 +82,7 @@ export function install(show) {
 /// Of each, `what` says what it is, `ends` whether it soon does so by itself,
 /// `open` whether it has not where only it can tell, and `cancel` ends it where
 /// nothing then comes of it. The runner's own scripts wait by other means.
-function track() {
+function track({ keeps, yields }) {
   const live = new Map();
   let ids = 0;
 
@@ -100,9 +101,7 @@ function track() {
   once("setTimeout", "clearTimeout", "timer ", (ms = 0) => ({
     what: `a timeout of ${ms} ms`,
     ends: !(ms > DRAIN),
-    // Without a delay it may be Yew's scheduler, which gives way to the browser
-    // through one and never runs again in this page if that does not come.
-    ...(ms > 0 ? {} : { cancel: undefined }),
+    ...(yields?.(ms) ? { cancel: undefined } : {}),
   }));
   once("requestAnimationFrame", "cancelAnimationFrame", "frame ", () => ({ what: "an animation frame", ends: true }));
   if (window.requestIdleCallback) {
@@ -180,7 +179,7 @@ function track() {
     target.addEventListener = (type, listener, options) => {
       addEventListener.call(target, type, listener, options);
       if (!listener || KEPT_LISTENERS.has(type) || options?.signal?.aborted) return;
-      if (target instanceof Element && byYew(options)) return;
+      if (keeps?.(target, type, options)) return;
       const id = key(type, listener, options);
       live.set(id, { what: `a ${type} listener on the ${name}` });
       options?.signal?.addEventListener("abort", () => live.delete(id));
@@ -202,6 +201,10 @@ function track() {
       const all = open();
       const kept = all.filter(({ cancel }) => !cancel);
       return kept.some(({ ends }) => ends) || (all.some(({ ends }) => ends) && (kept.length > 0 || changed()));
+    },
+    /// Have the frames asked for so far run, in place of being cancelled.
+    keepFrames() {
+      for (const [id, frame] of live) if (id.startsWith("frame ")) frame.cancel = undefined;
     },
     cancel() {
       for (const [id, { cancel }] of live) if (cancel) { cancel(); live.delete(id); }
