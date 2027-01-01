@@ -16,7 +16,7 @@ harness = false
 [dependencies]
 gloo-net = { version = "0.8.0", default-features = false, features = ["http"] }
 gloo-timers = "0.4.1"
-rehearsal-yew023 = { version = "0.1.0", path = "../../rehearsal-yew023" }
+rehearsal-yew023 = { version = "0.1.1", path = "../../rehearsal-yew023" }
 wasm-bindgen-futures = "0.4.81"
 web-sys = { version = "0.3.108", features = ["Storage", "Window"] }
 yew = { version = "0.23.0", features = ["csr"] }
